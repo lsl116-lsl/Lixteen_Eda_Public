@@ -2,17 +2,17 @@
 
 ViaLeap (formerly Lixteen EDA) is a native Windows x64 electronic design automation suite based on **KiCad 10.0.6** and built with C++20.
 
-- **Version**: `1.1.3`
+- **Version**: `1.1.4`
 - **License**: GNU General Public License v3.0 or later ([LICENSE](./LICENSE))
 - **Website**: [eda.lixteen.com](https://eda.lixteen.com)
 
 ---
 
-## What changed in v1.1.3
+## What changed in v1.1.4
 
-Device Center links each part number to a reusable symbol, footprint and 3D model. Create personal copies, switch a single part to your preferred resources and restore its original references. Existing project bindings keep their saved versions.
+Device Center keeps a single record per part. Eligible parts can be reviewed against the LCSC catalogue by code, manufacturer part number and package. Check the symbol, pad mapping and model, then confirm the part. This approval is tracked separately from physical first-article testing.
 
-The library editors can open without a project. The symbol tree loads at startup and footprint browsing defers model-specific work until a part is used. The title block now keeps project names separate when switching designs.
+A local PDF, TXT or CSV file is optional. Text matching helps locate the part number and package. Changes to reviewed resources invalidate the approval.
 
 ## Core Capabilities
 

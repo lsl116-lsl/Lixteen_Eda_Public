@@ -217,7 +217,7 @@ bool PartsDatabase::SetDeviceResource(const PartRecord& expected,const ResourceC
         return fail("保存失败，已保留原绑定");
     }
     it->footprint_id=next.footprint_id;
-    it->verify_status="unverified";it->verified_note="资源已更改，待审核";
+    it->verify_status="unverified";it->verified_note="资源已更改，待核查";
     invalidateReuseCacheLocked();
     return true;
 #else

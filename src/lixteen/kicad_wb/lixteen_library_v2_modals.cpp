@@ -609,8 +609,8 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
             "MISSING_FOOTPRINT",
             library::LrcSeverity::Error,
             aReq.footprint_id.empty()
-                ? "该器件尚未绑定 PCB 封装，严禁签核为「已校」！"
-                : ("找不到本地 .kicad_mod 封装文件 (" + aReq.footprint_id + ")，严禁签核为「已校」！"),
+                ? "该器件尚未绑定 PCB 封装，请先补齐再核查。"
+                : ("找不到本地 .kicad_mod 封装文件 (" + aReq.footprint_id + ")，请先补齐再核查。"),
             ""
         });
         ++report.error_count;
@@ -703,6 +703,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         fpCanvas = new FootprintPreviewCanvas(&dlg, 220, dark, false);
         if (fpRec)
         {
+            if (exact) fpCanvas->SetPartContext(partRec, &db);
             fpCanvas->SetData(fpRec, db.GetFootprintPreview(fpRec->footprint_id));
             fpCanvas->SetShowDimensions(true);
         }
@@ -779,6 +780,14 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     MacToolbarButton* onlineSyncBtn   = nullptr;
     std::optional<library::LcscSearchItem> lastVerifiedHit;
     auto state = exact && report.passed ? db.CheckLibraryPart(aReq.part_id) : library::LibraryReview{};
+    const auto awaitingHuman = [&state] { return state.level == 2 && state.catalogMatched; };
+    const bool automatic = exact && (state.level == 1 || awaitingHuman()) &&
+        !TrimAscii(partRec->lcsc_part).empty() &&
+        (partRec->sync_source == "builtin" || partRec->sync_source == "lcsc") &&
+        !db.ResourcesFor(*partRec).active();
+    std::optional<library::LcscVerification> currentMatch;
+    std::optional<library::ReviewDatasheet> sheet;
+    std::function<void()> resetMatch;
     std::function<std::string(const library::LcscVerification&)> acceptMatch;
     MacToolbarButton* signBtn = nullptr;
     if (partRec)
@@ -789,7 +798,9 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
 
         onlineStatusLbl = new wxStaticText(
             netCard, wxID_ANY,
-            Wx(!partRec->lcsc_part.empty()
+            Wx(state.catalogConfirmed
+                   ? "上次核查一致 · " + partRec->lcsc_part + " · " + partRec->mpn + " · " + partRec->package_code
+                   : !partRec->lcsc_part.empty()
                    ? ("立创联网核验：点击右侧「联网核验」实时比对 " + partRec->lcsc_part + " 的编码、型号和封装")
                    : ("该器件暂无立创编号，点击「联网核验」可按型号 " + partRec->mpn + " 联网查证")),
             wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
@@ -804,7 +815,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         onlineSyncBtn->SetBackgroundColour(pal.surfaceBg);
         onlineSyncBtn->ApplyTheme(dark);
         onlineSyncBtn->Hide();
-        onlineSyncBtn->Bind(wxEVT_BUTTON, [&, onlineStatusLbl, onlineSyncBtn](wxCommandEvent&) {
+        onlineSyncBtn->Bind(wxEVT_BUTTON, [&, netCard, onlineStatusLbl, onlineSyncBtn](wxCommandEvent&) {
             const auto* curPart = db.FindPart(aReq.part_id);
             if (!lastVerifiedHit || !curPart) return;
             auto updated = *curPart;
@@ -823,6 +834,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
                 mutated = true;
                 onlineSyncBtn->Hide();
                 onlineStatusLbl->SetForegroundColour(pal.statusGreen);
+                currentMatch.reset();
                 if (signBtn) signBtn->Enable(false);
                 onlineVerifyBtn->Enable(false);
                 onlineStatusLbl->SetLabel(Wx("已同步数据，请重新打开核查以验证最新绑定"));
@@ -855,8 +867,11 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
             }
             if (onlineWorker.joinable()) onlineWorker.join();
             onlineVerifyBtn->Enable(false);
-            const bool resumeSign = signBtn && signBtn->IsEnabled();
-            if (resumeSign) signBtn->Enable(false);
+            resetMatch();
+            const bool resumeSign = signBtn && signBtn->IsEnabled() && !awaitingHuman();
+            const bool waiting = resumeSign && state.level == 1;
+            if (waiting) signBtn->SetLabel(Wx("联网核查中"));
+            if (signBtn) signBtn->Enable(false);
             onlineSyncBtn->Hide();
             onlineStatusLbl->SetForegroundColour(pal.accentSoftFg);
             onlineStatusLbl->SetLabel(Wx("正在联网查询立创官方目录: " + queryKey + "..."));
@@ -865,7 +880,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
             const library::PartRecord snap = *curPart;
             onlineWorker = std::thread([&dlg, alive, snap, queryCode, queryKey, pal, netCard,
                                         onlineStatusLbl, onlineVerifyBtn, onlineSyncBtn, &lastVerifiedHit,
-                                        signBtn, resumeSign, &acceptMatch]() {
+                                        signBtn, resumeSign, waiting, &acceptMatch]() {
                 std::string searchErr;
                 std::optional<library::LcscSearchItem> matched;
                 std::optional<library::LcscVerification> receipt;
@@ -887,8 +902,9 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
                 if (alive->IsCancelled()) return;
                 PostToUiIfAlive(alive, &dlg, [snap, queryCode, matched, receipt, searchErr, pal, netCard,
                                               onlineStatusLbl, onlineVerifyBtn, onlineSyncBtn, &lastVerifiedHit,
-                                              signBtn, resumeSign, &acceptMatch](wxDialog*) {
+                                              signBtn, resumeSign, waiting, &acceptMatch](wxDialog*) {
                     onlineVerifyBtn->Enable(true);
+                    if (waiting) signBtn->SetLabel(Wx("核对图纸"));
                     if (resumeSign) signBtn->Enable(true);
                     if (!matched)
                     {
@@ -934,14 +950,14 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         auto* foot = new wxBoxSizer(wxHORIZONTAL);
         const int level = state.level;
         const bool blocked = !report.passed || !exact || !state.problem.empty() || level == 0;
-        const std::string summary = !report.passed ? "L0 · 请先修复结构错误" :
-            !exact ? "请从绑定符号和封装的器件发起审核" :
-            !state.problem.empty() ? "L0 · " + state.problem :
-            level == 4 ? "L4 正式库  ·  首件已签核，变更后重新审核" :
-            level == 3 ? "L3 装配已核  ·  首件待验，仍在候选库" :
-            level == 2 ? (state.history.find("免人工 L2 · ") != std::string::npos
-                ? "立创三项匹配  ·  已免人工 L2，待装配复核" : "L2 图纸已核  ·  请提交装配测量记录") :
-                         "L1 结构通过  ·  仅 L4 可进入正式库";
+        const std::string summary = !report.passed ? "请先修复结构错误" :
+            !exact ? "请从已绑定符号和封装的器件发起核查" :
+            !state.problem.empty() ? state.problem :
+            state.catalogConfirmed ? "已核查 · 联网＋人工确认" :
+            level == 4 ? "已核查 · 实物首件签核" :
+            level == 3 ? "装配已核 · 待实物首件签核" :
+            automatic ? "待核查 · 立创三项一致后可人工确认" :
+            level == 2 ? "图纸已核 · 待复核装配" : "结构通过 · 请核对图纸";
         auto* tipLbl = new wxStaticText(&dlg, wxID_ANY, Wx(summary),
                                          wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
         tipLbl->SetToolTip(Wx(summary + "\n" + state.history + state.fingerprint));
@@ -957,6 +973,14 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         closeBtn->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { dlg.EndModal(wxID_CANCEL); });
         foot->Add(closeBtn, 0, wxRIGHT, dlg.FromDIP(6));
 
+        auto* attach = new MacToolbarButton(&dlg, wxID_ANY, Wx("关联规格书（可选）"),
+                                             MacIconId::None, MacButtonVariant::Capsule);
+        attach->SetMinHeightDip(28);
+        attach->SetBackgroundColour(pal.chromeBg);
+        attach->ApplyTheme(dark);
+        attach->SetToolTip(Wx("本机提取文字，查找完整型号和封装代码。文件不会上传。"));
+        attach->Hide();
+        foot->Add(attach, 0, wxRIGHT, dlg.FromDIP(6));
         if (level >= 2)
         {
             auto* withdraw = new MacToolbarButton(&dlg, wxID_ANY, Wx("退回复核"),
@@ -975,31 +999,98 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
             });
             foot->Add(withdraw, 0, wxRIGHT, dlg.FromDIP(6));
         }
-        const std::string title = blocked ? "暂不可签核" : level == 4 ? "已完成 L4" :
-            level == 1 ? "L2 核对图纸" : level == 2 ? "L3 复核装配" : "L4 首件签核";
+        const std::string title = blocked ? "暂不可确认" : state.formal() ? "已核查" :
+            awaitingHuman() ? "人工确认" :
+            level == 1 ? "核对图纸" : level == 2 ? "复核装配" : "首件签核";
         signBtn = new MacToolbarButton(&dlg, wxID_OK, Wx(title), MacIconId::Save,
                                               MacButtonVariant::PrimaryAccent);
         signBtn->SetMinHeightDip(28);
-        signBtn->Enable(!blocked && level < 4);
+        signBtn->Enable(!blocked && !state.formal() && !awaitingHuman());
+        signBtn->SetName("ReviewDecision");
         signBtn->SetBackgroundColour(pal.chromeBg);
         signBtn->ApplyTheme(dark);
-        acceptMatch = [&, tipLbl, blocked](const library::LcscVerification& receipt) -> std::string {
-            if (blocked || state.level != 1) return {};
-            auto saved = db.AcceptLcscMatch(aReq.part_id, state, receipt);
-            if (!saved.problem.empty() || saved.level != 2)
-                return saved.problem.empty() ? "未保存匹配记录，请重新核查" : saved.problem;
-            state = std::move(saved);
-            mutated = true;
-            tipLbl->SetLabel(Wx("立创三项匹配  ·  已免人工 L2，待装配复核"));
+        resetMatch = [&, tipLbl, attach] {
+            currentMatch.reset();
+            if (!awaitingHuman()) return;
+            attach->Hide();
+            tipLbl->SetLabel(Wx("待核查 · 立创三项一致后可人工确认"));
+            tipLbl->SetForegroundColour(pal.textSecondary);
+            dlg.Layout();
+        };
+        const auto readyText = "立创三项一致 · 请查看符号、焊盘和 3D 后确认";
+        attach->Bind(wxEVT_BUTTON, [&, attach, tipLbl, readyText](wxCommandEvent&) {
+            if (!currentMatch || !onlineVerifyBtn->IsEnabled()) return;
+            if (sheet)
+                sheet.reset();
+            else
+            {
+                wxFileDialog file(&dlg, Wx("选择本地规格书"), {}, {},
+                                  "PDF / TXT / CSV|*.pdf;*.txt;*.csv", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+                if (file.ShowModal() != wxID_OK) return;
+                const auto* current = db.FindPart(aReq.part_id);
+                if (!current) return;
+                sheet = library::CompareReviewDatasheet(*current, file.GetPath().ToStdWstring());
+            }
+            attach->SetLabel(Wx(sheet ? "移除规格书" : "关联规格书（可选）"));
+            tipLbl->SetLabel(Wx(sheet ? sheet->summary : readyText));
+            tipLbl->SetForegroundColour(sheet && !sheet->matched ? pal.statusAmber : pal.textSecondary);
+            signBtn->Enable(!sheet || sheet->matched);
+            dlg.Layout();
+        });
+        acceptMatch = [&, tipLbl, blocked, attach, readyText](const library::LcscVerification& receipt) -> std::string {
+            if (blocked || state.formal()) return {};
+            if (state.level == 1)
+            {
+                auto saved = db.AcceptLcscMatch(aReq.part_id, state, receipt);
+                if (!saved.problem.empty() || !saved.catalogMatched)
+                    return saved.problem.empty() ? "未保存匹配记录，请重新核查" : saved.problem;
+                state = std::move(saved);
+                mutated = true;
+            }
+            if (!awaitingHuman()) return {};
+            currentMatch = receipt;
+            tipLbl->SetForegroundColour(sheet && !sheet->matched ? pal.statusAmber : pal.textSecondary);
+            tipLbl->SetLabel(Wx(sheet ? sheet->summary : readyText));
             tipLbl->SetToolTip(Wx(state.history + state.fingerprint));
-            signBtn->SetLabel(Wx("L3 复核装配"));
+            attach->Show();
+            signBtn->SetLabel(Wx("人工确认"));
+            signBtn->Enable(!sheet || sheet->matched);
             dlg.Layout();
             return {};
         };
-        signBtn->Bind(wxEVT_BUTTON, [&, blocked](wxCommandEvent&) {
+        signBtn->Bind(wxEVT_BUTTON, [&, blocked, tipLbl](wxCommandEvent&) {
             const int level = state.level;
             const auto title = SafeUtf8(signBtn->GetLabel());
-            if (blocked || level == 4) return;
+            if (blocked || state.formal() || !signBtn->IsEnabled()) return;
+            if (awaitingHuman())
+            {
+                if (!currentMatch || (sheet && !sheet->matched)) return;
+                if (!fpCanvas->IsView3D() || !fpCanvas->HasModelMesh())
+                {
+                    fpCanvas->SetView3D(true);
+                    tipLbl->SetLabel(Wx("查看 3D 后点击「人工确认」，缺少模型时请先补齐"));
+                    return;
+                }
+                const auto actor = SafeUtf8(wxGetUserId());
+                const auto& item = currentMatch->item();
+                SequoiaActionDialogSpec spec;
+                spec.icon = SequoiaDialogIcon::Info;
+                spec.title = "确认器件核查";
+                spec.message = item.lcsc_part + " · " + item.mpn + " · " + item.package_raw +
+                    (sheet ? "\n" + sheet->summary : "") + "\n核查人 " + actor +
+                    "\n确认后本器件标记为「已核查」，记录为联网＋人工确认，不代表实物首件通过。";
+                spec.checkbox_label = "我已查看并确认符号、引脚与焊盘对应关系及 3D 模型";
+                spec.primary_label = "确认核查";
+                const auto answer = ShowSequoiaActionDialog(&dlg, spec);
+                if (answer.action != SequoiaDialogAction::Primary || !answer.checkbox_checked) return;
+                const auto result = db.ConfirmLcscReview(aReq.part_id, state, *currentMatch, actor, true,
+                                                         sheet ? &*sheet : nullptr);
+                if (!result.formal())
+                    return ShowSequoiaNotice(&dlg, "未完成核查", result.problem);
+                mutated = true;
+                dlg.EndModal(wxID_OK);
+                return;
+            }
             library::LibraryEvidence entry;
             entry.target = level + 1;
             entry.previous = state.event;
@@ -1037,7 +1128,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
                  level == 2 ? "确认模型就位、引脚对齐、装配高度和配合净空均符合要求。" :
                               "确认该实物首件已完成焊接、安装配合和逐脚通断实测，结果全部合格。");
             spec.checkbox_label = "以上检查已逐项完成，凭证与当前版本一致";
-            spec.primary_label = level == 3 ? "批准进入正式库" : "提交本级审核";
+            spec.primary_label = level == 3 ? "确认首件实测" : "提交本级核查";
             const auto answer = ShowSequoiaActionDialog(&dlg, spec);
             if (answer.action != SequoiaDialogAction::Primary || !answer.checkbox_checked) return;
             entry.confirmed = true;
@@ -1058,6 +1149,12 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     SyncWindowSubtreeExplorerTheme(&dlg, dark);
     LixteenApplyUiFontToWindowTree(&dlg);
     FitAndClampDialogToDisplay(&dlg, wxSize(980, 720), wxSize(800, 580));
+    if (automatic && onlineVerifyBtn)
+    {
+        wxCommandEvent check(wxEVT_BUTTON, onlineVerifyBtn->GetId());
+        check.SetEventObject(onlineVerifyBtn);
+        onlineVerifyBtn->GetEventHandler()->ProcessEvent(check);
+    }
     dlg.ShowModal();
     alive->RequestClose();
     return mutated;

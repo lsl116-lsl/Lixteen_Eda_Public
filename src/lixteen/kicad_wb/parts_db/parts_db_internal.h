@@ -248,8 +248,8 @@ inline size_t CenterSymbolCount(const library::PartsDatabase& db)
 inline std::string VerifyStatusLabel(std::string_view st)
 {
     if (st == "error") return "异常";
-    if (st == "verified") return "L4 正式";
-    return "待审核";
+    if (st == "verified") return "已核查";
+    return "待核查";
 }
 
 inline MacBadgeTone VerifyBadgeTone(std::string_view st)

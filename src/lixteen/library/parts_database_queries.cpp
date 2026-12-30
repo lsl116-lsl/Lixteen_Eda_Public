@@ -2390,8 +2390,8 @@ std::vector<FacetGroup> PartsDatabase::ComputePartFacets(const PartFilterQuery& 
     if (!scoped.empty())
     {
         FacetGroup vg{"verify_status", "核查", {}};
-        vg.options.push_back({"verified", "L4 正式库", verCounts["verified"], 1.0});
-        if (verCounts["unverified"] > 0) vg.options.push_back({"unverified", "待审核", verCounts["unverified"], 2.0});
+        vg.options.push_back({"verified", "已核查", verCounts["verified"], 1.0});
+        if (verCounts["unverified"] > 0) vg.options.push_back({"unverified", "待核查", verCounts["unverified"], 2.0});
         if (verCounts["error"] > 0) vg.options.push_back({"error", "异常", verCounts["error"], 3.0});
         pushIfNonEmpty(std::move(vg));
     }
@@ -2477,9 +2477,9 @@ std::vector<FacetGroup> PartsDatabase::ComputeFootprintFacets(const FootprintFil
     }
     if (!scoped.empty())
     {
-        FacetGroup vg{"verify_status", "审核", {}};
-        vg.options.push_back({"verified", "L4 正式库", verCounts["verified"], 1.0});
-        vg.options.push_back({"unverified", "待审核", verCounts["unverified"], 2.0});
+        FacetGroup vg{"verify_status", "核查", {}};
+        vg.options.push_back({"verified", "已核查", verCounts["verified"], 1.0});
+        vg.options.push_back({"unverified", "待核查", verCounts["unverified"], 2.0});
         if (verCounts["error"]) vg.options.push_back({"error", "异常", verCounts["error"], 3.0});
         out.push_back(std::move(vg));
     }

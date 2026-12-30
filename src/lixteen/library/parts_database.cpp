@@ -2270,7 +2270,7 @@ bool PartsDatabase::SetPartVerifyStatus(std::string_view part_id,
     const std::string st  = ToLowerAscii(TrimAscii(verify_status));
     if (st != "unverified" && st != "error")
     {
-        if (out_err) *out_err = "只有逐级认证至 L4 才能进入正式库";
+        if (out_err) *out_err = "请通过器件核查完成确认，不能直接修改核查状态";
         return false;
     }
     for (auto& p : m_parts)
@@ -2298,7 +2298,7 @@ bool PartsDatabase::SetSymbolVerifyStatus(std::string_view symbol_id,
     const std::string st  = ToLowerAscii(TrimAscii(verify_status));
     if (st != "unverified" && st != "error")
     {
-        if (out_err) *out_err = "只有逐级认证至 L4 才能进入正式库";
+        if (out_err) *out_err = "请通过器件核查完成确认，不能直接修改核查状态";
         return false;
     }
     for (auto& s : m_symbols)
@@ -2326,7 +2326,7 @@ bool PartsDatabase::SetFootprintVerifyStatus(std::string_view footprint_id,
     const std::string st  = ToLowerAscii(TrimAscii(verify_status));
     if (st != "unverified" && st != "error")
     {
-        if (out_err) *out_err = "只有逐级认证至 L4 才能进入正式库";
+        if (out_err) *out_err = "请通过器件核查完成确认，不能直接修改核查状态";
         return false;
     }
     for (auto& f : m_footprints)

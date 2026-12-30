@@ -6,18 +6,32 @@
 namespace lixteen::library
 {
 // A certificate belongs to one exact part/symbol/land-pattern/model combination.
-// Raw catalogue rows are always candidates. Only a live L4 can join the formal view.
+// Catalogue confirmation and physical first-article sign-off are distinct evidence.
 struct LibraryReview
 {
     int level = 0;
+    bool catalogMatched = false;
+    bool catalogConfirmed = false;
     std::int64_t event = 0;
     std::string fingerprint;
     std::string problem;
     std::string history;
     int pins = 0;
     double pitch = 0, drill = 0, height = 0;
-    bool formal() const { return level == 4 && problem.empty(); }
+    bool formal() const
+    {
+        return problem.empty() && (level == 4 || (level == 3 && catalogMatched && catalogConfirmed));
+    }
 };
+
+struct ReviewDatasheet
+{
+    std::filesystem::path path;
+    std::string digest, summary;
+    bool matched = false;
+};
+
+ReviewDatasheet CompareReviewDatasheet(const struct PartRecord&, const std::filesystem::path&);
 
 struct LibraryEvidence
 {

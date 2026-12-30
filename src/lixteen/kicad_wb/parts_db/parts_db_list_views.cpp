@@ -312,7 +312,11 @@ void GlobalSymbolListBox::OnDrawItem(wxDC& aDc, const wxRect& aRect, size_t aN) 
                                (rec.source_kind == "user") ? "自建" : "标准";
     pushRightPill(srcTxt, pal.btnCapsuleBg, pal.btnCapsuleBorder, pal.textSecondary);
 
-    if (rec.verify_status == "error" || rec.verify_status == "unverified")
+    if (rec.verify_status == "verified")
+        pushRightPill(VerifyStatusLabel(rec.verify_status),
+                      m_owner->m_dark ? wxColour(18, 56, 36) : wxColour(220, 252, 231),
+                      wxColour(), pal.statusGreen);
+    else
     {
         const bool isErr = (rec.verify_status == "error");
         pushRightPill(VerifyStatusLabel(rec.verify_status),
@@ -664,7 +668,11 @@ void PartsListBox::OnDrawItem(wxDC& aDc, const wxRect& aRect, size_t aN) const
                       pal.btnCapsuleBg, pal.btnCapsuleBorder, pal.textSecondary);
     }
     const std::string effVerify = p.footprint_id.empty() ? "error" : p.verify_status;
-    if (effVerify == "error" || effVerify == "unverified")
+    if (effVerify == "verified")
+        pushRightPill(VerifyStatusLabel(effVerify),
+                      m_owner->m_dark ? wxColour(18, 56, 36) : wxColour(220, 252, 231),
+                      wxColour(), pal.statusGreen);
+    else
     {
         const bool isErr = (effVerify == "error");
         pushRightPill(VerifyStatusLabel(effVerify),

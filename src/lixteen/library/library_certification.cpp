@@ -7,7 +7,9 @@
 #include "lixteen/library/library_quality_auditor.h"
 #include "lixteen/cloud/cloud_sync.h"
 #include "lixteen/util/fs.h"
+#include "lixteen/library/datasheet_ai_builder.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include "step_geometry.h"
@@ -331,6 +333,14 @@ struct Statement
 
 constexpr const char* catalogActor = "LCSC_MATCH_V1";
 
+// A separate receipt at the third ledger step, never a measurement or a grade-4 event.
+constexpr const char* humanReference = "LCSC_HUMAN_V1";
+std::string humanDigest(const std::string& fingerprint, const std::string& actor, const std::string& notes)
+{
+    return hashOf(std::string(humanReference) + "/" + fingerprint + "/" +
+                  std::to_string(actor.size()) + "/" + actor + "/" + notes);
+}
+
 LibraryEvidence catalogExemption(const PartRecord& part)
 {
     LibraryEvidence e;
@@ -383,7 +393,7 @@ ProjectRevisionSource ProjectBinding::capture(PartsDatabase& db, const std::stri
     if (!p || p->part_id != id) throw std::runtime_error("找不到精确的器件 ID");
     const auto review = db.reviewLocked(*p, false, nullptr, false);
     if (!trial && (!review.formal() || p->mpn.empty() || p->manufacturer.empty()))
-        throw std::runtime_error("请选择有制造商、完整原厂型号和有效 L4 审核的器件");
+        throw std::runtime_error("请选择有制造商、完整原厂型号和有效核查记录的器件");
     const auto* s = db.findSymbolLocked(p->symbol_lib_id);
     const auto* f = db.findFootprintLocked(p->footprint_id);
     auto a = snapshot(*p, s, f, db.originalSymbolLocked(*p),db.resourcesLocked(*p));
@@ -418,7 +428,7 @@ bool ProjectBinding::Withdrawn(const PartsDatabase& db, const LockedDevice& item
     if (db.m_sqlite)
     {
         Statement q(db.m_sqlite, "SELECT revoked FROM library_review WHERE pid=?1 AND digest=?2 "
-                                 "AND grade=?3 ORDER BY seq DESC LIMIT 1");
+                                 "AND (grade=?3 OR (?3=4 AND grade=3 AND ref='LCSC_HUMAN_V1')) ORDER BY seq DESC LIMIT 1");
         if (!q.bind(1, item.part) || !q.bind(2, item.sourceDigest) ||
             sqlite3_bind_int(q.st,3,item.released ? 4 : 1)!=SQLITE_OK)
             throw std::runtime_error("无法查询撤回记录");
@@ -615,7 +625,7 @@ bool PartsDatabase::SetPreferredSymbol(const std::string& id,const std::string& 
     }
     it->symbol_lib_id=next;
     it->verify_status="unverified";
-    it->verified_note="符号已变更，待审核";
+    it->verified_note="符号已变更，待核查";
     invalidateReuseCacheLocked();
     return true;
 #else
@@ -722,8 +732,16 @@ LibraryReview PartsDatabase::reviewLocked(const PartRecord& p, bool audit, const
             const int level=sqlite3_column_int(rows.st,1);
             changed |= rows.col(2)!=a.digest || level!=r.level+1;
             const bool exempt = level == 2 && rows.col(3) == catalogActor && rows.col(6).empty();
-            if (exempt)
+            const bool human = level == 3 && rows.col(4) == humanReference && rows.col(6).empty();
+            if (human)
             {
+                changed |= !r.catalogMatched || TrimAscii(rows.col(3)).empty() || rows.col(5).empty() ||
+                           rows.col(7).empty() || rows.col(7) != humanDigest(a.digest, rows.col(3), rows.col(5));
+                r.catalogConfirmed = !changed;
+            }
+            else if (exempt)
+            {
+                r.catalogMatched = true;
                 const auto e = catalogExemption(p);
                 changed |= !fp || resourcesLocked(p,false).active() || !eligibleForExemption(p, *fp) || rows.col(4) != e.reference ||
                            rows.col(5) != e.findings || rows.col(7).empty() || rows.col(7) != catalogDigest(p, a.digest);
@@ -735,8 +753,13 @@ LibraryReview PartsDatabase::reviewLocked(const PartRecord& p, bool audit, const
             }
             r.event=sqlite3_column_int64(rows.st,0);
             r.level=level;
-            r.history+=(exempt ? "免人工 L2 · " : "L"+std::to_string(level)+" · "+rows.col(3)+" · ")+rows.col(4)+" · "+
-                       rows.col(5)+"\n";
+            if (human)
+                r.history += "联网＋人工确认 · " + rows.col(3) + " · " + rows.col(5) + "\n";
+            else if (level == 1)
+                r.history += "结构核查 · " + rows.col(5).substr(0, rows.col(5).find("（待人工签核）")) + "\n";
+            else
+                r.history += (exempt ? "立创联网核查 · " : "L"+std::to_string(level)+" · "+rows.col(3)+" · ")+
+                             rows.col(4)+" · "+rows.col(5)+"\n";
         }
         if (rc!=SQLITE_DONE) return fail("无法完成审核记录检查");
     }
@@ -744,7 +767,7 @@ LibraryReview PartsDatabase::reviewLocked(const PartRecord& p, bool audit, const
     {
         if (allowRevoke && r.event && !revokeReviewLocked('p',p.part_id,"文件、绑定或证据已变化"))
             return fail("无法撤销旧审核，已停止放行");
-        r.level=0; r.event=0; r.history.clear();
+        r.level=0; r.event=0; r.history.clear(); r.catalogMatched=r.catalogConfirmed=false;
         if (!a.problem.empty()) return fail(a.problem);
         if (request || !audit) return fail(allowRevoke ? "内容或证据已变更，原审核已撤销" : "文件或凭证不再匹配");
     }
@@ -773,7 +796,8 @@ LibraryReview PartsDatabase::reviewLocked(const PartRecord& p, bool audit, const
         if (request) return fail("请先执行 L1 结构复核");
         LibraryEvidence l1;
         l1.target=1; l1.reviewer="LRC"; l1.reference="自动结构核对";
-        l1.findings=std::to_string(r.pins)+" 脚 · "+report.summary;
+        l1.findings = std::to_string(r.pins) + " 脚 · 逐脚映射通过" +
+                      (report.warning_count ? " · " + std::to_string(report.warning_count) + " 条提醒" : "");
         if (!record(m_sqlite,p,*fp,r,l1,{})) return fail("结构记录写入失败，请重新审核");
         r.level=1; r.event=sqlite3_last_insert_rowid(static_cast<sqlite3*>(m_sqlite));
         r.history="L1 · "+l1.findings+"\n";
@@ -781,7 +805,7 @@ LibraryReview PartsDatabase::reviewLocked(const PartRecord& p, bool audit, const
     }
     if (!request) return r;
     const auto& e=*request;
-    if (e.target<2 || e.target>4 || e.target!=r.level+1 ||
+    if (r.catalogConfirmed || e.reference == humanReference || e.target<2 || e.target>4 || e.target!=r.level+1 ||
         e.previous!=r.event || e.fingerprint!=r.fingerprint)
         return fail("审核版本已变化或级别不连续，不能跳级");
     if (!e.confirmed || TrimAscii(e.reviewer).empty() || TrimAscii(e.reference).empty() ||
@@ -864,7 +888,7 @@ LibraryReview PartsDatabase::reviewLocked(const PartRecord& p, bool audit, const
     saved.pins=r.pins; saved.pitch=r.pitch; saved.drill=r.drill; saved.height=r.height;
     return saved;
 #else
-    return fail("本构建无 SQLite，不能申请正式入库");
+    return fail("本构建无 SQLite，无法保存核查结果");
 #endif
 }
 
@@ -887,6 +911,89 @@ LibraryReview PartsDatabase::AcceptLcscMatch(const std::string& id, const Librar
     const auto digest = catalogDigest(*p, result.fingerprint);
     if (digest.empty() || !record(m_sqlite, *p, *fp, result, catalogExemption(*p), digest))
         return fail("无法保存立创匹配记录，请重新核查");
+    return reviewLocked(*p, false, nullptr);
+#else
+    return fail("认证需要 SQLite 审核记录");
+#endif
+}
+
+ReviewDatasheet CompareReviewDatasheet(const PartRecord& part, const fs::path& path)
+{
+    ReviewDatasheet result;
+    result.path = path;
+    result.summary = "无法读取规格书，请换用可复制文本的 PDF 或文本文件";
+    const auto ext = ToLowerAscii(PathToUtf8String(path.extension()));
+    if (!path.is_absolute() || (ext != ".pdf" && ext != ".txt" && ext != ".csv")) return result;
+    const auto data = contents(path);
+    if (data.empty() || (ext == ".pdf" && !data.starts_with("%PDF-"))) return result;
+    result.digest = hashOf(data);
+    if (result.digest.empty()) return result;
+    // Local text extraction only. Never send the file to a catalogue or an AI service.
+    const auto doc = LoadDatasheetSourceForAi(PathToUtf8String(path), 32000);
+    if (!doc.ok || TrimAscii(doc.raw_text).empty() || result.digest != hashOf(contents(path))) return result;
+    const auto text = ToLowerAscii(doc.raw_text);
+    const auto word = [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-'; };
+    const auto contains = [&](const std::string& value) {
+        const auto key = ToLowerAscii(TrimAscii(value));
+        if (key.empty()) return false;
+        for (size_t i = text.find(key); i != std::string::npos; i = text.find(key, i + 1))
+        {
+            const auto end = i + key.size();
+            if ((!i || !word(text[i - 1])) && (end == text.size() || !word(text[end]))) return true;
+        }
+        return false;
+    };
+    const bool mpn = contains(part.mpn), package = contains(part.package_code);
+    result.matched = mpn && package;
+    result.summary = std::string("规格书文本 · 型号") + (mpn ? "命中" : "未找到") +
+                     " · 封装" + (package ? "命中" : "未找到") + (doc.truncated ? "（节选）" : "");
+    return result;
+}
+
+LibraryReview PartsDatabase::ConfirmLcscReview(const std::string& id, const LibraryReview& expected,
+                                              const LcscVerification& receipt, std::string reviewer,
+                                              bool confirmed, const ReviewDatasheet* optionalSheet)
+{
+    LibraryReview result;
+    auto fail = [&](const std::string& why) { result.problem = why; return result; };
+#ifdef LIXTEEN_HAS_SQLITE3
+    reviewer = TrimAscii(reviewer);
+    if (!confirmed || reviewer.empty()) return fail("请由核查人确认符号、焊盘和 3D 模型");
+    std::unique_lock lock(m_mutex);
+    const auto* p = findPartLocked(id);
+    if (!p || p->part_id != id || !LcscVerification::Matches(*p, receipt.item()))
+        return fail("立创编码、型号和封装必须与当前器件一致");
+    result = reviewLocked(*p, true, nullptr);
+    if (!result.problem.empty()) return result;
+    if (!result.catalogMatched || result.level != 2 || !expected.problem.empty() || expected.event != result.event ||
+        expected.fingerprint != result.fingerprint)
+        return fail("器件或核查记录已变化，请重新联网核查");
+    if (TrimAscii(p->manufacturer).empty() || p->category.empty() || p->category == "pending")
+        return fail("请先补全厂商和分类");
+    const auto* fp = findFootprintLocked(p->footprint_id);
+    const auto* sym = findSymbolLocked(p->symbol_lib_id);
+    const auto model = CachedSupplierModel(*p, *fp);
+    if (!model.file.empty() && !model.boardDatum) return fail(model.status + "，需复核模型定位");
+    const auto current = [&]() { return snapshot(*p, sym, fp, originalSymbolLocked(*p), resourcesLocked(*p)); };
+    const auto a = current();
+    if (!a.problem.empty() || a.digest != result.fingerprint || a.model.empty() ||
+        !Measure3dModelBoundsMm(a.path).valid)
+        return fail("请检查当前型号绑定的 3D 模型与外形");
+    LibraryEvidence entry;
+    entry.target = 3;
+    entry.reviewer = reviewer;
+    entry.reference = humanReference;
+    entry.findings = "已查看符号、焊盘和 3D · " + catalogExemption(*p).reference;
+    if (optionalSheet)
+    {
+        const auto checked = CompareReviewDatasheet(*p, optionalSheet->path);
+        if (!checked.matched || checked.digest != optionalSheet->digest || !optionalSheet->matched)
+            return fail("规格书已变化或未命中，请重新选择或移除");
+        entry.findings += " · " + checked.summary + " · SHA-256 " + checked.digest;
+    }
+    const auto digest = humanDigest(a.digest, reviewer, entry.findings);
+    if (digest.empty() || current().digest != a.digest || !record(m_sqlite, *p, *fp, result, entry, digest))
+        return fail("核查期间内容已变化或记录未保存，请重试");
     return reviewLocked(*p, false, nullptr);
 #else
     return fail("认证需要 SQLite 审核记录");
@@ -982,7 +1089,7 @@ std::set<std::string> PartsDatabase::formalIdsLocked(char kind, bool allowRevoke
 #ifdef LIXTEEN_HAS_SQLITE3
     std::vector<std::string> candidates;
     {
-        Statement rows(m_sqlite,"SELECT pid FROM library_review WHERE grade=4 AND revoked=''");
+        Statement rows(m_sqlite,"SELECT DISTINCT pid FROM library_review WHERE (grade=4 OR (grade=3 AND ref='LCSC_HUMAN_V1')) AND revoked=''");
         if (!rows.st) return ids;
         int rc;
         while ((rc=sqlite3_step(rows.st))==SQLITE_ROW) candidates.push_back(rows.col(0));

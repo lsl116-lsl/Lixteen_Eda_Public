@@ -443,6 +443,9 @@ public:
                          const std::string& footprint={}) const;
     LibraryReview AcceptLcscMatch(const std::string& id, const LibraryReview& expected,
                                   const class LcscVerification& receipt);
+    LibraryReview ConfirmLcscReview(const std::string& id, const LibraryReview& expected,
+                                    const LcscVerification& receipt, std::string reviewer, bool confirmed,
+                                    const ReviewDatasheet* optionalSheet = nullptr);
     LibraryReview CheckLibraryPart(const std::string& id, const LibraryEvidence* submission = nullptr);
     bool WithdrawLibraryPart(const std::string& id, const std::string& reason);
     bool IsSqliteBacked() const noexcept { return m_sqliteBacked; }

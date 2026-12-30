@@ -776,8 +776,8 @@ void LIXTEEN_PARTS_DB_DIALOG::updatePartInspector(bool aFillEditor)
     if (m_partVerifyBadge)
     {
         m_partVerifyBadge->SetBadge(Wx(VerifyStatusLabel(effVerify)), VerifyBadgeTone(effVerify), true);
-        m_partVerifyBadge->SetToolTip(Wx(effVerify == "verified" ? "已完成 L4 首件签核" :
-            effVerify == "error" ? "器件绑定异常，点击核查查看详情" : "尚未完成 L4 首件签核，点击核查查看进度"));
+        m_partVerifyBadge->SetToolTip(Wx(effVerify == "verified" ? "已核查，点击核查查看确认方式" :
+            effVerify == "error" ? "器件绑定异常，点击核查查看详情" : "点击核查，查看当前型号的符号、焊盘和 3D"));
     }
     if (m_partFavBtn)
     {

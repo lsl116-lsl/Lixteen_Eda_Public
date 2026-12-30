@@ -113,8 +113,8 @@ DeviceCenterPanel::DeviceCenterPanel(wxWindow* parent,library::PartsDatabase& da
     auto* left=new MacCardPanel(this,12);
     auto* listing=new wxBoxSizer(wxVERTICAL);
     m_scopes=new MacSegmentedControl(left,wxID_ANY,{
-        {MacIconId::None,Wx("正式"),Wx("通过 L4 的具体器件")},
-        {MacIconId::None,Wx("型号"),Wx("包含尚待审核的原厂型号")},
+        {MacIconId::None,Wx("已核查"),Wx("已完成核查的具体器件")},
+        {MacIconId::None,Wx("型号"),Wx("包含尚待核查的原厂型号")},
         {MacIconId::None,Wx("模板"),Wx("没有具体型号的记录")},
         {MacIconId::None,Wx("资源"),Wx("没有器件引用的符号或封装")},
         {MacIconId::None,Wx("全部"),Wx("全部目录记录")}});
@@ -349,11 +349,11 @@ void DeviceCenterPanel::setEmpty()
     m_views->Enable(false);
     m_status->SetBadge(Wx("未选中"),MacBadgeTone::Neutral,false);
     const bool formal=m_scope==CatalogScope::Formal && m_search->IsEmpty();
-    label(m_title,formal ? "暂无完成首件审核的器件" : "没有匹配的目录记录");
-    label(m_info,formal ? "切换到「型号」或「模板」查看待审核器件，也可以打开双排连接器候选包。" :
+    label(m_title,formal ? "暂无已核查的器件" : "没有匹配的目录记录");
+    label(m_info,formal ? "切换到「型号」或「模板」查看待核查器件，也可以打开双排连接器候选包。" :
                          "请更换关键词，或切换到「全部」查看其他类型。");
     label(m_mesh,"3D 模型");
-    label(m_hint,"正式库仅显示当前通过 L4 的具体器件。");
+    label(m_hint,"选择「已核查」可筛选已确认的器件。");
     m_title->GetParent()->Layout();
 }
 
@@ -380,7 +380,7 @@ void DeviceCenterPanel::showBinding(std::size_t row)
     m_detail=m_catalog.inspect(row);
     label(m_title,b.label);
     m_status->SetBadge(Wx(!p ? "资源" : !b.device ? "模板 · 不可采购" :
-        b.formal ? "L4 正式" : "待审核"),b.formal ? MacBadgeTone::Success : MacBadgeTone::Warning,true);
+        b.formal ? "已核查" : "待核查"),b.formal ? MacBadgeTone::Success : MacBadgeTone::Warning,true);
     m_views->Enable(true);
     m_locate->Enable(p && m_package.empty());
     m_title->GetParent()->Layout();

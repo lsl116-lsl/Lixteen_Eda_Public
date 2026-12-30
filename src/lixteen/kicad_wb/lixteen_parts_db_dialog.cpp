@@ -314,7 +314,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
             LixteenSetWindowFontRole(m_symInspTitle, LIXTEEN_FONT_ROLE::SECTION_TITLE, wxFONTWEIGHT_BOLD);
             stRow->Add(m_symInspTitle, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-            m_symVerifyBadge = new MacStatusBadge(m_symInspCard, Wx("待审核"), MacBadgeTone::Warning, true);
+            m_symVerifyBadge = new MacStatusBadge(m_symInspCard, Wx("待核查"), MacBadgeTone::Warning, true);
             stRow->Add(m_symVerifyBadge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
             m_symRepartBtn = new MacToolbarButton(m_symInspCard, wxID_ANY, Wx("分区"),
@@ -560,7 +560,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         m_fpDensityBadge = new MacStatusBadge(m_fpInspCard, Wx("标准 N"), MacBadgeTone::Accent, false);
         fpTitleRow->Add(m_fpDensityBadge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(5));
 
-        m_fpVerifyBadge = new MacStatusBadge(m_fpInspCard, Wx("待审核"), MacBadgeTone::Warning, true);
+        m_fpVerifyBadge = new MacStatusBadge(m_fpInspCard, Wx("待核查"), MacBadgeTone::Warning, true);
         fpTitleRow->Add(m_fpVerifyBadge, 0, wxALIGN_CENTER_VERTICAL);
         inspSz->Add(fpTitleRow, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
 
@@ -978,7 +978,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         LixteenSetWindowFontRole(m_partInspTitle, LIXTEEN_FONT_ROLE::SECTION_TITLE, wxFONTWEIGHT_BOLD);
         nameRow->Add(m_partInspTitle, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-        m_partVerifyBadge = new MacStatusBadge(m_partInspCard, Wx("待审核"), MacBadgeTone::Warning, true);
+        m_partVerifyBadge = new MacStatusBadge(m_partInspCard, Wx("待核查"), MacBadgeTone::Warning, true);
         nameRow->Add(m_partVerifyBadge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
         m_partLrcBtn = new MacToolbarButton(m_partInspCard, wxID_ANY, Wx("核查"),
@@ -2263,7 +2263,7 @@ void LIXTEEN_PARTS_DB_DIALOG::openLrcVerifyDialog(const std::string& aPartId,
     if (ShowLrcVerifyAndSignOffModal(this, m_host, req))
     {
         RefreshDatabaseViews();
-        setStatusMessage(Wx("已刷新审核状态，仅 L4 可进入正式库"));
+        setStatusMessage(Wx("已更新器件核查状态"));
     }
 }
 

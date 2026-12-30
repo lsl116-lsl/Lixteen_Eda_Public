@@ -577,10 +577,10 @@ void LIXTEEN_PARTS_DB_DIALOG::createNewPartReusingSymbol(const library::SymbolRe
     auto* code=input("code","立创编码","可选，无编码也可保存");
     auto* buy=input("purchase","采购链接","可选");
     layout->Add(grid,0,wxEXPAND|wxBOTTOM,gap);
-    auto* feedback=label("保存为待审核器件，不会自动进入正式库。");
+    auto* feedback=label("保存后显示在器件库，状态为待核查。");
     layout->Add(feedback,0,wxEXPAND|wxBOTTOM,gap);
     auto* row=new wxBoxSizer(wxHORIZONTAL);
-    auto* cancel=action("取消");auto* save=action("保存待审核器件",true);
+    auto* cancel=action("取消");auto* save=action("保存待核查器件",true);
     row->AddStretchSpacer();row->Add(cancel,0,wxRIGHT,gap);row->Add(save);
     layout->Add(row,0,wxEXPAND);
     auto* outer=new wxBoxSizer(wxVERTICAL);
@@ -693,7 +693,7 @@ void LIXTEEN_PARTS_DB_DIALOG::createNewPartReusingSymbol(const library::SymbolRe
     if (form.ShowModal()!=wxID_OK) return;
     RefreshDatabaseViews();
     ShowDeviceCenter({},rec.mpn);
-    setStatusMessage(Wx("已创建 "+rec.mpn+"　·　待审核"));
+    setStatusMessage(Wx("已创建 "+rec.mpn+"　·　待核查"));
 }
 
 // ============================================================================
