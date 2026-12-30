@@ -991,9 +991,41 @@ StandardizedFootprintName NormalizeFootprintNameToLixteenStandard(
         return out;
     };
 
+    // Exact catalog aliases must take precedence over package-size heuristics.
+    if (low == "crystal_smd_3225_2pin" || low == "xtal_smd_3225_2p")
+        return finalize(kLxFpCrystalSw, "XTAL_SMD_3225_2P", "crystal_sw", true);
+    if (low == "sw_smd_2pin_0805" || low == "sw_tact_3x4_smd")
+        return finalize(kLxFpCrystalSw, "SW_TACT_3x4_SMD", "crystal_sw", true);
+    if (low == "sw_tact_smd_4p_5.1x5.1" || low == "sw_tact_5.1x5.1_4p")
+        return finalize(kLxFpCrystalSw, "SW_TACT_5.1x5.1_4P", "crystal_sw", true);
+    if (low == "soic-8w" || low == "soic-8w_5.3x5.3_p1.27_208mil")
+        return finalize(kLxFpIcDual, "SOIC-8W_5.3x5.3_P1.27_208mil", "ic_dual", true);
+    if (low == "esop-8-tp4056" || low == "esop-8_3.9x4.9_p1.27_tp4056")
+        return finalize(kLxFpIcDual, "ESOP-8_3.9x4.9_P1.27_TP4056", "ic_dual", true);
+    if (low == "usb_c_receptacle_poweronly" || low == "usb_c_6p_hro_31_m_17")
+        return finalize(kLxFpConn, "USB_C_6P_HRO_31_M_17", "conn", true);
+
     if (rawName.empty())
     {
         return finalize(kLxFpUser, "SPEC_Custom_FP", "conn", false);
+    }
+
+    // EasyEDA supplies explicit rows/columns. "8P" alone does not distinguish 1x08 from 2x04.
+    const auto rc = low.find("-r2-c");
+    if (rc != std::string::npos && (low.starts_with("hdr") || low.starts_with("femaleheader") ||
+                                    low.starts_with("pinheader") || low.starts_with("pinsocket")))
+    {
+        const int count = std::atoi(low.c_str() + rc + 5);
+        const double pitch = ParsePitchFromName(low) > 0 ? ParsePitchFromName(low) : hint_pitch_mm;
+        if (count > 0 && count <= 128 && pitch > 0 && (!hint_pin_count || hint_pin_count == count * 2))
+        {
+            const std::string kind = low.starts_with("female") || low.starts_with("pinsocket") ||
+                                     low.find("-f-r") != std::string::npos ? "SKT" : "HDR";
+            const std::string orient = mountUp == "SMD" || low.find("smd") != std::string::npos ? "SMD" :
+                low.find("-h-") != std::string::npos ? "H" : low.find("-v-") != std::string::npos ? "V" : "TH";
+            return finalize(kLxFpUser, kind + "_2x" + (count < 10 ? "0" : "") + std::to_string(count) +
+                            "_P" + FmtCompactMm(pitch) + "_" + orient, "conn", false);
+        }
     }
 
     // 1. Already standardized Lixteen MOD_ / SPEC_
@@ -1334,6 +1366,14 @@ StandardizedFootprintName NormalizeFootprintNameToLixteenStandard(
                                    ((low.find("horiz") != std::string::npos || EndsWithNoCase(low, "_h")) ? "H" : "V");
         char colBuf[16]{};
         std::snprintf(colBuf, sizeof(colBuf), "%02d", cols);
+        if (rows == 2 && (low.find("_pm") != std::string::npos || low.find("-pm") != std::string::npos ||
+                          low.starts_with("pinsocket")))
+        {
+            const auto face = low.find("-wc") != std::string::npos || low.find("pwz") != std::string::npos ? "H" :
+                              low.find("pzz") != std::string::npos ? "V" : "TH";
+            return finalize(kLxFpUser, "SKT_2x" + std::string(colBuf) + "_P" + FmtCompactMm(pitch) + "_" +
+                            (orient == "SMD" || orient == "H" ? orient : face), "conn", false);
+        }
         return finalize(kLxFpConn, "HDR_" + std::to_string(rows) + "x" + colBuf + "_P" + FmtCompactMm(pitch) + "_" + orient, "conn", true);
     }
     if (low.find("fpc") != std::string::npos || low.find("ffc") != std::string::npos)
@@ -1541,7 +1581,7 @@ FootprintDfmSanitizeResult SanitizeKicadModAndAuditDfm(
     {
         res.issues.push_back({
             "FINE_DAM", "warning",
-            "相邻焊盘最小铜距为 " + FmtCompactMm(res.min_pad_gap_mm) + " mm，小于 0.12 mm（可能无绿油阻焊桥，建议采用 _HD 或确认板厂工艺）",
+            "相邻焊盘最小铜距为 " + FmtCompactMm(res.min_pad_gap_mm) + " mm，小于 0.12 mm（可能无绿油阻焊桥，请核对原厂焊盘和板厂工艺能力）",
             false});
     }
 

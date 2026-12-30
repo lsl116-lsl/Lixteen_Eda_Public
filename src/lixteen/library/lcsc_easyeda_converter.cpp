@@ -1,3 +1,4 @@
+#include "lixteen/library/symbol_defaults.h"
 #include "library/lcsc_importer_internal.h"
 #include "lixteen/agent/sch_synthesis.h"
 
@@ -395,7 +396,7 @@ SvgArc3Pt ParseEasyEdaSingleArcSvg(std::string_view svg)
 void ParseEasyEdaPinSvgVector(std::string_view pathSvg, double startX, double startY, double eeRotDeg,
                               double& outLenMm, int& outKiCadAngleDeg)
 {
-    outLenMm = 2.54;
+    outLenMm = kDefaultPinLengthMm;
     int normRot = ((static_cast<int>(std::lround(eeRotDeg)) % 360) + 360) % 360;
     outKiCadAngleDeg = (normRot + 180) % 360;
 
@@ -937,7 +938,7 @@ bool ConvertEasyEdaSymbolToKiCadEntry(const nlohmann::json& resultObj,
                 const double      eeY      = ParseNum(hf[5]);
                 const double      eeRot    = ParseNum(hf[6]);
 
-                double pinLenMm = 2.54;
+                double pinLenMm = lixteen::library::kDefaultPinLengthMm;
                 int    kiAngDeg = 0;
                 const std::string pathSvg = (sections.size() > 2) ? SplitChar(sections[2], '~')[0] : std::string();
                 ParseEasyEdaPinSvgVector(pathSvg, eeX, eeY, eeRot, pinLenMm, kiAngDeg);
@@ -1232,8 +1233,9 @@ bool IsStandardSmallPassiveFootprint(std::string_view category, const Standardiz
 }
 
 /// Extracts EasyEDA schematic symbol pins from `dataStr.shape` (`P~...`) into tabular pins for clean topology rendering.
-std::vector<TabularPinRow> ExtractEasyEdaSymbolPins(const nlohmann::json& dataStr)
+std::vector<TabularPinRow> ExtractEasyEdaSymbolPins(const nlohmann::json& dataStr, bool& invalidPinCode)
 {
+    invalidPinCode = false;
     std::vector<TabularPinRow> pins;
     if (!dataStr.is_object() || !dataStr.contains("shape") || !dataStr["shape"].is_array()) return pins;
 
@@ -1262,7 +1264,12 @@ std::vector<TabularPinRow> ExtractEasyEdaSymbolPins(const nlohmann::json& dataSt
         }
         if (sections.empty()) continue;
         const auto headFields = SplitChar(sections[0], '~');
-        if (headFields.size() < 4) continue;
+        if (headFields.size() < 4 || headFields[2].size() != 1 ||
+            headFields[2][0] < '0' || headFields[2][0] > '4' || Trim(headFields[3]).empty())
+        {
+            invalidPinCode = true;
+            if (headFields.size() < 4) continue;
+        }
 
         TabularPinRow row;
         row.electrical_type = MapEasyEdaElectricalType(headFields[2]);

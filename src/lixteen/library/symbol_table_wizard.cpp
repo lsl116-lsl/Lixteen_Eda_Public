@@ -1,4 +1,5 @@
 #include "lixteen/library/symbol_table_wizard.h"
+#include "lixteen/library/symbol_defaults.h"
 #include "lixteen/util/csv.h"
 #include "lixteen/util/str.h"
 
@@ -884,7 +885,7 @@ agent::SynthSymbolSpec BuildSynthSymbolSpecFromTable(
 {
     agent::SynthSymbolSpec syn;
     syn.name              = spec.symbol_name.empty() ? "Lixteen_Custom_IC" : spec.symbol_name;
-    syn.archetype         = "ic";
+    syn.archetype         = (spec.category == "connector_mech" || spec.category == "connector") ? "connector" : "ic";
     syn.reference_prefix  = spec.reference_prefix.empty() ? "U" : spec.reference_prefix;
     syn.default_value     = spec.default_value.empty() ? syn.name : spec.default_value;
     syn.default_footprint = spec.footprint_fpid;
@@ -1186,22 +1187,26 @@ agent::SynthSymbolSpec BuildSynthSymbolSpecFromTable(
         prev.body_h_mm       = bh;
         prev.diff_pair_count = diffPairs;
 
-        for (size_t i = 0; i < infos.size(); ++i)
+        // The renderer groups contacts by side, unlike the interleaved input table.
+        std::map<std::string, const TabularPinRow*> rows;
+        for (const auto& row : arranged)
+            rows.emplace(row.number, &row);
+        for (const auto& info : infos)
         {
-            const auto& info = infos[i];
             SymbolPreviewPin pp;
             pp.number          = info.number;
             pp.name            = info.name;
             pp.electrical_type = info.electrical_type;
-            if (i < arranged.size())
+            pp.side = info.out_dx < 0 ? "left" : info.out_dx > 0 ? "right" :
+                      info.out_dy < 0 ? "top" : "bottom";
+            if (const auto it = rows.find(info.number); it != rows.end())
             {
-                pp.side         = arranged[i].side;
-                pp.group        = arranged[i].group;
-                pp.is_diff_pair = arranged[i].is_diff_pair;
+                pp.group        = it->second->group;
+                pp.is_diff_pair = it->second->is_diff_pair;
             }
             pp.x_mm = info.offset_x_mm;
             pp.y_mm = info.offset_y_mm;
-            constexpr double kPinLen = 3.81;
+            constexpr double kPinLen = kDefaultPinLengthMm;
             pp.body_x_mm = info.offset_x_mm - info.out_dx * kPinLen;
             pp.body_y_mm = info.offset_y_mm - info.out_dy * kPinLen;
 

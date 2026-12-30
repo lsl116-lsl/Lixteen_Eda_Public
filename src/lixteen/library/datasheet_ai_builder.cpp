@@ -911,7 +911,7 @@ DatasheetAiBuildResult BuildLibraryAssetsFromAiDatasheet(
 
     // 1. Deterministic IPC-7351 Footprint calculation (Primary Density)
     IpcFootprintParams primaryParams = extracted.ipc_params;
-    primaryParams.density = opts.primary_density;
+    primaryParams.density = IpcDensityLevel::Nominal;
     if (primaryParams.pin_count <= 0 && !extracted.pins.empty())
     {
         primaryParams.pin_count = static_cast<int>(extracted.pins.size());
@@ -953,15 +953,6 @@ DatasheetAiBuildResult BuildLibraryAssetsFromAiDatasheet(
 
     out.footprint_lib_nick       = !opts.custom_fp_lib_nick.empty() ? opts.custom_fp_lib_nick : stdFp.lib_nick;
     out.canonical_footprint_name = stdFp.base_fp_name;
-    if (opts.primary_density == IpcDensityLevel::Least)
-    {
-        out.canonical_footprint_name = ApplyFootprintDensitySuffix(stdFp.base_fp_name, "HD");
-    }
-    else if (opts.primary_density == IpcDensityLevel::Most)
-    {
-        out.canonical_footprint_name = ApplyFootprintDensitySuffix(stdFp.base_fp_name, "HS");
-    }
-
     const std::string modelDirName = Model3dShapesDirForFpLib(out.footprint_lib_nick);
     const std::string model3dUri =
         "${KICAD10_3DMODEL_DIR}/" + modelDirName + "/" + stdFp.base_fp_name + ".step";
@@ -1006,31 +997,9 @@ DatasheetAiBuildResult BuildLibraryAssetsFromAiDatasheet(
 
     FootprintDfmSanitizeOptions dfmOpts;
     dfmOpts.target_silk_width_mm = 0.10;
-    dfmOpts.courtyard_excess_mm  = (opts.primary_density == IpcDensityLevel::Least) ? 0.10 : 0.25;
+    dfmOpts.courtyard_excess_mm  = 0.25;
     out.dfm_audit = SanitizeKicadModAndAuditDfm(rawMod, out.canonical_footprint_name, model3dUri, dfmOpts);
     out.kicad_mod_content = out.dfm_audit.ok ? out.dfm_audit.sanitized_mod_text : rawMod;
-
-    // 5. Optional High-Density (_HD / IPC-L) companion footprint for compact dense boards
-    if (opts.generate_hd_companion && out.fp_result.mount_type == "SMD" &&
-        opts.primary_density != IpcDensityLevel::Least)
-    {
-        IpcFootprintParams hdParams = primaryParams;
-        hdParams.density            = IpcDensityLevel::Least;
-        out.fp_hd_result            = ComputeIpc7351Footprint(hdParams);
-        if (out.fp_hd_result.ok)
-        {
-            out.canonical_hd_footprint_name = ApplyFootprintDensitySuffix(stdFp.base_fp_name, "HD");
-            IpcFootprintResult namedHd      = out.fp_hd_result;
-            namedHd.resolved_name           = out.canonical_hd_footprint_name;
-            const std::string rawHdMod      = FormatIpc7351KiCadMod(hdParams, namedHd, model3dUri);
-
-            FootprintDfmSanitizeOptions hdDfm = dfmOpts;
-            hdDfm.courtyard_excess_mm         = 0.10;
-            const auto hdAud = SanitizeKicadModAndAuditDfm(
-                rawHdMod, out.canonical_hd_footprint_name, model3dUri, hdDfm);
-            out.kicad_mod_hd_content = hdAud.ok ? hdAud.sanitized_mod_text : rawHdMod;
-        }
-    }
 
     // 6. Deterministic 3D CAD Model synthesis (STEP AP214 + VRML 2.0) directly from mechanical dims
     out.step_3d_content = SynthesizeIpc7351StepAp214(primaryParams, namedPrimary);
@@ -1244,35 +1213,6 @@ DatasheetAiCommitResult CommitDatasheetAiBuildToLibrary(
         fpRec.geom_fingerprint  = build.geometry_fingerprint;
         db.UpsertCustomFootprint(fpRec);
 
-        // Optional _HD high-density companion
-        if (opts.write_hd_companion && !build.kicad_mod_hd_content.empty())
-        {
-            const std::string hdName = ApplyFootprintDensitySuffix(baseFpName, "HD");
-            out.fp_hd_mod_path       = prettyDir / (hdName + ".kicad_mod");
-            std::string hdMod        = build.kicad_mod_hd_content;
-            {
-                const std::string modelUri =
-                    "${KICAD10_3DMODEL_DIR}/" + Model3dShapesDirForFpLib(targetFpLibNick) +
-                    "/" + baseFpName + ".step";
-                FootprintDfmSanitizeOptions hdOpts;
-                hdOpts.courtyard_excess_mm = 0.10;
-                const auto resan = SanitizeKicadModAndAuditDfm(hdMod, hdName, modelUri, hdOpts);
-                if (resan.ok) hdMod = resan.sanitized_mod_text;
-            }
-            if (WriteTextFileUtf8(out.fp_hd_mod_path, hdMod, nullptr))
-            {
-                FootprintRecord hdRec    = fpRec;
-                hdRec.footprint_id       = hdName;
-                hdRec.display_name       = hdName;
-                hdRec.ipc_density        = "L";
-                hdRec.kicad_fpid         = targetFpLibNick + ":" + hdName;
-                hdRec.disk_mod_path      = out.fp_hd_mod_path;
-                hdRec.density_tier       = "HD";
-                hdRec.base_footprint_id  = baseFpName;
-                db.UpsertCustomFootprint(hdRec);
-                out.saved_hd_footprint_fpid = hdRec.kicad_fpid;
-            }
-        }
     }
     else
     {

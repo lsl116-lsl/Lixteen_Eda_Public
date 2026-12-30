@@ -113,6 +113,16 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
                                        const std::filesystem::path& model_3d_path       = {},
                                        std::string_view             source_kind_hint    = {});
 
+/// Only for a device snapshot whose supplier revision and hashes were independently validated.
+/// An unbound template always uses the ordinary stock model check.
+LibraryAuditReport AuditBoundLibraryItemLrc(std::string_view             symbol_sexpr,
+                                       std::string_view             footprint_mod_text,
+                                       std::string_view             footprint_name_hint,
+                                       std::string_view             category_hint,
+                                       const std::filesystem::path& model_3d_path,
+                                       std::string_view             source_kind_hint,
+                                       std::string_view             bound_model_uri);
+
 /// Convenience helper that extracts a single named `(symbol "<name>" ...)` entry from a `.kicad_sym` file
 /// and reads a `.kicad_mod` file from disk before running `AuditLibraryItemLrc`.
 LibraryAuditReport AuditLibraryFilesLrc(const std::filesystem::path& sym_lib_path,

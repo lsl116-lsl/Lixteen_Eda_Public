@@ -1,3 +1,4 @@
+#include "library/lcsc_model.h"
 #include "kicad_wb/parts_db/parts_db_internal.h"
 
 namespace lixteen::wb
@@ -374,8 +375,8 @@ FootprintListBox::FootprintListBox(LIXTEEN_PARTS_DB_DIALOG* aOwner, wxWindow* aP
         {
             SetSelection(hit);
             m_owner->updateFootprintInspector();
+            m_owner->applySelectedFootprintOrPick();
         }
-        if (m_owner) m_owner->applySelectedFootprintOrPick();
     });
     Bind(wxEVT_RIGHT_DOWN, [this](wxMouseEvent& aEvt) {
         const wxPoint pos = aEvt.GetPosition();
@@ -480,7 +481,7 @@ void FootprintListBox::OnDrawItem(wxDC& aDc, const wxRect& aRect, size_t aN) con
     }
     if (rec.body_z_mm > 0.01)
     {
-        pushRightPill("H " + FormatMm(rec.body_z_mm) + "mm",
+        pushRightPill("模板高 " + FormatMm(rec.body_z_mm) + "mm",
                       pal.btnCapsuleBg, pal.btnCapsuleBorder, pal.textSecondary);
     }
     if (rec.density_tier == "HD" || rec.ipc_density == "L")
@@ -505,7 +506,7 @@ void FootprintListBox::OnDrawItem(wxDC& aDc, const wxRect& aRect, size_t aN) con
     const int y1       = aRect.y + FromDIP(7);
     const int clipW1   = (std::max)(24, rightCursor - textLeft - FromDIP(6));
     int       t1h      = 0;
-    DrawEllipsizedGdiText(aDc, titleFont, pal.textPrimary, Wx(rec.standard_code), textLeft, y1, clipW1, &t1h);
+    DrawEllipsizedGdiText(aDc, titleFont, pal.textPrimary, Wx(FootprintTitle(rec)), textLeft, y1, clipW1, &t1h);
 
     const wxFont subFont = LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::CAPTION);
     std::string  sub     = std::to_string(rec.pin_count) + "P";
@@ -654,9 +655,12 @@ void PartsListBox::OnDrawItem(wxDC& aDc, const wxRect& aRect, size_t aN) const
                               : (m_owner->m_dark ? wxColour(64, 46, 18) : wxColour(254, 243, 199)),
                       wxColour(), isBasic ? pal.statusGreen : pal.statusAmber);
     }
-    if (p.height_mm > 0.01)
+    if (const auto height=library::SelectionHeight(p); height.mm > 0.01)
     {
-        pushRightPill("H " + FormatMm(p.height_mm) + "mm",
+        const char* label=height.kind==library::HeightKind::Catalog ? "目录高 " :
+                          height.kind==library::HeightKind::Limit ? "限高 " :
+                          height.kind==library::HeightKind::Conflict ? "保守高 " : "参考高 ";
+        pushRightPill(label + FormatMm(height.mm) + "mm",
                       pal.btnCapsuleBg, pal.btnCapsuleBorder, pal.textSecondary);
     }
     const std::string effVerify = p.footprint_id.empty() ? "error" : p.verify_status;

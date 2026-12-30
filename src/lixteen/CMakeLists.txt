@@ -36,6 +36,17 @@ if(MSVC AND _lixteen_standalone)
     )
 endif()
 
+# Ninja may miss MSVC /showIncludes in a localized shell. Keep the symbol
+# generator, batch commands and import fallback on the same pin-length revision.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(SOURCE
+        agent/sch_synthesis.cpp library/footprint_symbol_studio.cpp
+        library/lcsc_easyeda_converter.cpp library/symbol_table_wizard.cpp
+        kicad_wb/lixteen_workbench_library.cpp
+        kicad_wb/lixteen_fp_sym_studio_dialogs.cpp
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/lixteen/library/symbol_defaults.h")
+endif()
 add_library(lixteen_core STATIC
     workbench/auto_save_policy.cpp
     workbench/command_registry.cpp
@@ -54,6 +65,12 @@ add_library(lixteen_core STATIC
     library/naming_standard.cpp
     library/library_quality_auditor.cpp
     library/parts_database.cpp
+    library/library_certification.cpp
+    library/device_catalog.cpp
+    library/candidate_intake.cpp
+    library/embedded_model_codec.cpp
+    library/project_binding.cpp
+    library/device_package.cpp
     library/parts_database_schema_seed.cpp
     library/builtin_passive_catalog.cpp
     library/parts_database_queries.cpp
@@ -62,6 +79,10 @@ add_library(lixteen_core STATIC
     library/symbol_table_wizard.cpp
     library/footprint_symbol_studio.cpp
     library/lcsc_importer.cpp
+    library/lcsc_model.cpp
+    library/connector_import.cpp
+    library/step_geometry.cpp
+    library/header_models.cpp
     library/lcsc_easyeda_converter.cpp
     library/project_library_ingestor.cpp
     library/datasheet_ai_builder.cpp
@@ -162,6 +183,30 @@ if(_lixteen_standalone)
             set(_lixteen_vcpkg_x64 "${_lixteen_vcpkg_x64_alt}")
         endif()
     endif()
+    if(EXISTS "${_lixteen_vcpkg_x64}/include/zstd.h" AND EXISTS "${_lixteen_vcpkg_x64}/lib/zstd.lib")
+        set(_vl_zstd_include "${_lixteen_vcpkg_x64}/include")
+        target_link_libraries(lixteen_core PRIVATE "${_lixteen_vcpkg_x64}/lib/zstd.lib")
+        if(EXISTS "${_lixteen_vcpkg_x64}/bin/zstd.dll")
+            file(COPY "${_lixteen_vcpkg_x64}/bin/zstd.dll" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+    endif()
+    if(EXISTS "${_lixteen_vcpkg_x64}/include/opencascade/STEPControl_Reader.hxx"
+       AND EXISTS "${_lixteen_vcpkg_x64}/lib/TKDESTEP.lib")
+        set_source_files_properties(library/step_geometry.cpp PROPERTIES
+            INCLUDE_DIRECTORIES "${_lixteen_vcpkg_x64}/include/opencascade"
+            COMPILE_DEFINITIONS LIXTEEN_HAS_OCCT=1)
+            # Standalone executables don't inherit the desktop application DLL directory.
+        file(GLOB _lixteen_cad_dlls "${_lixteen_vcpkg_x64}/bin/TK*.dll"
+             "${_lixteen_vcpkg_x64}/bin/freetype*.dll" "${_lixteen_vcpkg_x64}/bin/libpng*.dll"
+             "${_lixteen_vcpkg_x64}/bin/bz2*.dll" "${_lixteen_vcpkg_x64}/bin/brotli*.dll"
+             "${_lixteen_vcpkg_x64}/bin/tbb*.dll")
+        if(_lixteen_cad_dlls)
+            file(COPY ${_lixteen_cad_dlls} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+        foreach(_tk IN ITEMS TKDESTEP TKXSBase TKTopAlgo TKMesh TKBRep TKMath TKernel)
+            target_link_libraries(lixteen_core PRIVATE "${_lixteen_vcpkg_x64}/lib/${_tk}.lib")
+        endforeach()
+    endif()
     if(EXISTS "${_lixteen_vcpkg_x64}/include/sqlite3.h" AND EXISTS "${_lixteen_vcpkg_x64}/lib/sqlite3.lib")
         target_include_directories(lixteen_core SYSTEM PRIVATE "${_lixteen_vcpkg_x64}/include")
         target_link_libraries(lixteen_core PRIVATE "${_lixteen_vcpkg_x64}/lib/sqlite3.lib")
@@ -180,10 +225,17 @@ if(_lixteen_standalone)
 else()
     find_package(unofficial-sqlite3 CONFIG REQUIRED)
     find_package(ZLIB REQUIRED)
+    set(_vl_zstd_include "${ZSTD_INCLUDE_DIR}")
+    target_link_libraries(lixteen_core PRIVATE ${ZSTD_LIBRARY})
     target_compile_definitions(lixteen_core PRIVATE LIXTEEN_USE_KICAD_JSON_COMMON=1)
     target_compile_definitions(lixteen_core PUBLIC LIXTEEN_HAS_SQLITE3=1 LIXTEEN_HAS_ZLIB=1)
     target_include_directories(lixteen_core PUBLIC "${CMAKE_SOURCE_DIR}/include")
     target_link_libraries(lixteen_core PUBLIC kicommon PRIVATE nlohmann_json unofficial::sqlite3::sqlite3 ZLIB::ZLIB)
+    if(OCC_FOUND)
+        set_source_files_properties(library/step_geometry.cpp PROPERTIES COMPILE_DEFINITIONS LIXTEEN_HAS_OCCT=1)
+            target_include_directories(lixteen_core SYSTEM PRIVATE "${OCC_INCLUDE_DIR}")
+        target_link_libraries(lixteen_core PRIVATE ${OCC_LIBRARIES})
+    endif()
     if(TARGET pcbcommon)
         target_link_libraries(pcbcommon PUBLIC lixteen_core)
     endif()
@@ -274,6 +326,9 @@ if(NOT _lixteen_standalone AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kicad_wb/lixt
         kicad_wb/parts_db/parts_db_list_views.cpp
         kicad_wb/parts_db/parts_db_symbols_footprints.cpp
         kicad_wb/parts_db/parts_db_parts_catalog.cpp
+        kicad_wb/parts_db/device_center.cpp
+        kicad_wb/lixteen_candidate_dialog.cpp
+    kicad_wb/lixteen_project_binding.cpp
         kicad_wb/parts_db/parts_db_schematic_sync.cpp
         kicad_wb/lixteen_lcsc_import_dialog.cpp
         kicad_wb/lixteen_project_lib_ingest_dialog.cpp
@@ -405,4 +460,19 @@ if(WIN32)
         target_compile_options(lixteen_launcher PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     target_link_libraries(lixteen_launcher PRIVATE Shell32 User32 Advapi32 Bcrypt Version Dbghelp)
+endif()
+
+# A localized MSVC /showIncludes prefix may be decoded incorrectly by Ninja.
+# Keep direct dependencies for ABI-sensitive project/assembly records even
+# when the implicit include scanner returns no header dependencies.
+set_property(SOURCE
+    library/project_binding.cpp library/library_certification.cpp library/candidate_intake.cpp
+    fab/fab_exporter.cpp kicad_wb/lixteen_workbench_export.cpp kicad_wb/lixteen_workbench_library.cpp
+    kicad_wb/parts_db/parts_db_schematic_sync.cpp
+    APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/lixteen/fab/fab_exporter.h;${CMAKE_CURRENT_SOURCE_DIR}/include/lixteen/library/project_binding.h")
+if(_vl_zstd_include)
+    set_source_files_properties(library/embedded_model_codec.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${_vl_zstd_include};${CMAKE_CURRENT_SOURCE_DIR}/../../engine/kicad/libs/kimath/include"
+        COMPILE_DEFINITIONS LIXTEEN_EMBEDDED_MODEL=1)
 endif()

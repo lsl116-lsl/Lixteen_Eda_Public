@@ -1683,7 +1683,7 @@ void LIXTEEN_CANVAS_LINK_BAR::showSchSymbolPopup(const wxRect& aRect)
     const std::string placeSymSc =
         m_host->GetEffectiveKicadActionShortcut("eeschema.InteractiveDrawing.placeSymbol", "A");
     std::vector<LixteenMenuEntry> items;
-    items.push_back({LixteenMenuEntry::Kind::Action, wxString::FromUTF8("分类筛选器件选型库 (阻容/MOS/IC/接口)..."),
+    items.push_back({LixteenMenuEntry::Kind::Action, wxString::FromUTF8("按分类查找器件..."),
                      wxString::FromUTF8(placeSymSc.empty() ? partsDbSc : placeSymSc),
                      MacIconId::PartsDb, MacSemanticTint::Blue, false, false, false, true,
                      [h = m_host]() { h->OpenPartsDatabaseDialog("parts"); }});

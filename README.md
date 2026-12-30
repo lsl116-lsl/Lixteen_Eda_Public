@@ -2,17 +2,17 @@
 
 ViaLeap (formerly Lixteen EDA) is a native Windows x64 electronic design automation suite based on **KiCad 10.0.6** and built with C++20.
 
-- **Version**: `1.1.2`
+- **Version**: `1.1.3`
 - **License**: GNU General Public License v3.0 or later ([LICENSE](./LICENSE))
 - **Website**: [eda.lixteen.com](https://eda.lixteen.com)
 
 ---
 
-## What changed in v1.1.2
+## What changed in v1.1.3
 
-Search shortcuts by command, abbreviation or full key combination. Use F6 for design rules and F11 for the engineering calculator. The default AD profile also adds shortcuts for copper editing, stitching vias and board outlines.
+Device Center links each part number to a reusable symbol, footprint and 3D model. Create personal copies, switch a single part to your preferred resources and restore its original references. Existing project bindings keep their saved versions.
 
-PCB editing previews copper clearance while moving tracks and vias, then refills affected zones on placement. This release also includes net-class design rules, more consistent DRC runs, improved unit conversion, single-file Altium imports and recent-project management.
+The library editors can open without a project. The symbol tree loads at startup and footprint browsing defers model-specific work until a part is used. The title block now keeps project names separate when switching designs.
 
 ## Core Capabilities
 

@@ -149,6 +149,10 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_settings->m_ShowHiddenFields = false;
     GetRenderSettings()->m_ShowHiddenFields = false;
 
+    // The manager can open this editor before any schematic has requested
+    // a preload. SyncLibraries waits for these jobs and only lists loaded rows.
+    // AsyncLoad skips disabled and already loaded entries.
+    PROJECT_SCH::SymbolLibAdapter( &Prj() )->AsyncLoad();
     m_libMgr = new LIB_SYMBOL_LIBRARY_MANAGER( *this );
 
     m_treePane = new SYMBOL_TREE_PANE( this, m_libMgr );

@@ -352,6 +352,10 @@ LIXTEEN_PCB_TITLEBLOCK_DIALOG::LIXTEEN_PCB_TITLEBLOCK_DIALOG( PCB_EDIT_FRAME* aF
                      wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER ),
         m_frame( aFrame )
 {
+    // The document supplies these controls. Restoring a previous dialog's text
+    // here would copy its title block and drawing sheet into another project.
+    SetGeometryOnlyPersistence( true );
+
     auto* root = new wxBoxSizer( wxVERTICAL );
     auto* body = new wxBoxSizer( wxHORIZONTAL );
 

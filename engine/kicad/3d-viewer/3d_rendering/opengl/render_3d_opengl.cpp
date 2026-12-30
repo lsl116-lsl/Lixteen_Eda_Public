@@ -927,7 +927,7 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
                     }
                 };
 
-                if( !fp->Models().empty() )
+                if( !m_importedModels.Source( fp )->Models().empty() )
                 {
                     const double zpos = m_boardAdapter.GetFootprintZPos( fp->IsFlipped() );
                     const VECTOR2I fpos = fp->GetPosition();
@@ -945,7 +945,7 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
                     }
                     fpMtx = glm::scale( fpMtx, SFVEC3F( biuScale3d * UNITS3D_TO_UNITSPCB ) );
 
-                    for( const FP_3DMODEL& sM : fp->Models() )
+                    for( const FP_3DMODEL& sM : m_importedModels.Source( fp )->Models() )
                     {
                         if( !sM.m_Show || sM.m_Filename.empty() )
                             continue;
@@ -1493,9 +1493,9 @@ void RENDER_3D_OPENGL::get3dModelsSelected( std::list<MODELTORENDER> &aDstRender
                 continue;
         }
 
-        if( !fp->Models().empty() )
+        if( !m_importedModels.Source( fp )->Models().empty() )
         {
-            if( m_boardAdapter.IsFootprintShown( fp ) )
+            if( m_boardAdapter.IsFootprintShown( fp, m_importedModels.InferredMount( fp ) ) )
             {
                 const bool isFlipped = fp->IsFlipped();
 
@@ -1512,7 +1512,7 @@ void RENDER_3D_OPENGL::get3dModelsFromFootprint( std::list<MODELTORENDER> &aDstR
                                                  const FOOTPRINT* aFootprint,
                                                  bool aRenderTransparentOnly, bool aIsSelected )
 {
-    if( !aFootprint->Models().empty() )
+    if( !m_importedModels.Source( aFootprint )->Models().empty() )
     {
         const double zpos = m_boardAdapter.GetFootprintZPos( aFootprint->IsFlipped() );
 
@@ -1573,7 +1573,7 @@ void RENDER_3D_OPENGL::get3dModelsFromFootprint( std::list<MODELTORENDER> &aDstR
         fpMatrix = glm::scale( fpMatrix, SFVEC3F( modelunit_to_3d_units_factor ) );
 
         // Get the list of model files for this model
-        for( const FP_3DMODEL& sM : aFootprint->Models() )
+        for( const FP_3DMODEL& sM : m_importedModels.Source( aFootprint )->Models() )
         {
             if( !sM.m_Show || sM.m_Filename.empty() )
                 continue;

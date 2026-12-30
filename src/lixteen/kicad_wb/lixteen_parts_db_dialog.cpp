@@ -1,4 +1,7 @@
+#include "kicad_wb/lixteen_candidate_dialog.h"
 #include "kicad_wb/parts_db/parts_db_internal.h"
+#include "kicad_wb/parts_db/device_center.h"
+#include "kicad_wb/parts_db/lcsc_model_sync.h"
 #include <pgm_base.h>
 #include <wx/display.h>
 
@@ -15,7 +18,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
                                                  const std::string&      aInitialTabOrFpid,
                                                  const std::string&      aSymbolNetlist)
     : wxDialog(aMode == Mode::Studio ? nullptr : aParent, wxID_ANY,
-               Wx(aMode == Mode::FootprintPicker ? "选择 PCB 封装" : "库中心"),
+               Wx(aMode == Mode::FootprintPicker ? "选择 PCB 封装" : "器件中心"),
                wxDefaultPosition, wxDefaultSize,
                (aMode == Mode::Studio
                     ? (wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX | wxMINIMIZE_BOX | wxCLIP_CHILDREN)
@@ -66,6 +69,12 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
     }
     if (m_mode == Mode::FootprintPicker)
     {
+        m_initialFpid = TrimAscii(m_initialFpid);
+        if (m_host)
+        {
+            if (auto initial = m_host->GetPartsDatabase().FindDensityVariant(m_initialFpid, "N"))
+                m_initialFpid = initial->kicad_fpid;
+        }
         m_fpCompFilter = ParseFootprintPickerContext(
             m_initialFpid, aSymbolNetlist, m_host ? &m_host->GetPartsDatabase() : nullptr);
         if (m_fpCompFilter.pin_count > 0)
@@ -96,28 +105,28 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         auto* hdrRow = new wxBoxSizer(wxHORIZONTAL);
 
         m_titleLbl = new wxStaticText(this, wxID_ANY,
-                                      Wx(m_mode == Mode::FootprintPicker ? "选择封装" : "库中心"));
+                                      Wx(m_mode == Mode::FootprintPicker ? "选择封装" : "器件中心"));
         LixteenSetWindowFontRole(m_titleLbl, LIXTEEN_FONT_ROLE::DIALOG_TITLE);
         hdrRow->Add(m_titleLbl, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
 
         m_hintLbl = new wxStaticText(this, wxID_ANY, wxEmptyString);
         m_hintLbl->Hide();
 
-        // Flat top tabs: Studio = [器件库 | 符号库 | 封装库 | 工程 BOM], Picker = [封装库 | 器件库]
+        // One parts page owns both selection and maintenance.
         std::vector<MacSegmentedControl::SegmentItem> tabs;
         if (m_mode == Mode::Studio)
         {
             tabs = {
-                {MacIconId::ChipIc, Wx("器件库"), Wx("按分类与参数筛选元器件，支持多厂商替代与连续放置")},
-                {MacIconId::PlaceComponent, Wx("符号库"), Wx("管理全局原理图符号库，支持分区调整与直接编辑")},
-                {MacIconId::PcbBoard, Wx("封装库"), Wx("管理全局 PCB 封装与 3D 模型，支持导入 STEP 与直接编辑")},
-                {MacIconId::Annotate, Wx("工程 BOM"), Wx("同步原理图器件参数并导出合并后 BOM")},
+                {MacIconId::ChipIc, Wx("器件库"), Wx("查找、放置或编辑器件，查看规格、替代料和关联资源")},
+                {MacIconId::PlaceComponent, Wx("符号库"), Wx("管理原理图符号和引脚")},
+                {MacIconId::PcbBoard, Wx("封装库"), Wx("管理 PCB 焊盘、封装尺寸和 3D 模型")},
+                {MacIconId::Annotate, Wx("物料清单"), Wx("查看当前工程的用料，核对器件参数并导出 BOM")},
             };
         }
         else
         {
             tabs = {
-                {MacIconId::PcbBoard, Wx("封装库"), Wx("按贴装、密度、引脚数与间距筛选封装")},
+                {MacIconId::PcbBoard, Wx("封装库"), Wx("按贴装、引脚数与间距筛选封装")},
                 {MacIconId::ChipIc, Wx("器件库"), Wx("从器件库选定对应封装")},
             };
         }
@@ -163,6 +172,19 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
 
     // 2. Pages Container
     auto* pagesHost = new wxBoxSizer(wxVERTICAL);
+    if (m_mode == Mode::Studio && m_host)
+    {
+        m_center = new DeviceCenterPanel(this,m_host->GetPartsDatabase(),m_dark);
+        m_center->locatePart=[this](const std::string& id) {
+            if (!m_host || !m_host->GetPartsDatabase().FindPart(id)) return;
+            if (id==m_selectedPartId)
+                SelectMainTab(1);
+            else
+                ShowDeviceCenter({},id);
+        };
+        pagesHost->Add(m_center,1,wxEXPAND);
+        m_center->Hide();
+    }
 
     // ------------------------------------------------------------------------
     // Page 0: Global Symbols (mode 0) & Global Footprints (mode 1)
@@ -213,13 +235,17 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
             m_symNewWizardBtn->SetMinHeightDip(28);
             m_symNewWizardBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
                 if (!m_host) return;
-                LIXTEEN_SYMBOL_WIZARD_DIALOG dlg(this, m_host);
+                LIXTEEN_SYMBOL_WIZARD_DIALOG dlg(this, m_host, "@personal");
                 if (dlg.ShowModal() == wxID_OK)
                 {
                     m_host->GetPartsDatabase().ScanGlobalUserLibraries(m_host->GetUserLibraryRoot(), true);
                     m_host->RefreshPartsDatabaseWorkspaceScan();
                     RefreshDatabaseViews();
-                    setStatusMessage(Wx("已新建符号并同步至全局库"));
+                    const auto id=dlg.GetCreatedSymbolLibId();
+                    m_selectedSymId=id;
+                    setStatusMessage(Wx("已保存个人符号 "+id));
+                    if (auto* symbol=m_host->GetPartsDatabase().FindSymbol(id))
+                        createNewPartReusingSymbol(*symbol);
                 }
             });
             symTopRow->Add(m_symNewWizardBtn, 0, wxALIGN_CENTER_VERTICAL);
@@ -230,7 +256,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
             const SymCatDef sCats[] = {
                 {"", "全部"}, {"passive", "无源"}, {"discrete", "分立"},
                 {"power_ic", "电源"}, {"mcu_mpu", "处理器"}, {"analog_logic", "模拟"},
-                {"connector", "接口"}, {"power_net", "电源网络"}, {"user", "自建"},
+                {"connector", "接口"}, {"user", "自建"},
             };
             for (const auto& sc : sCats)
             {
@@ -288,7 +314,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
             LixteenSetWindowFontRole(m_symInspTitle, LIXTEEN_FONT_ROLE::SECTION_TITLE, wxFONTWEIGHT_BOLD);
             stRow->Add(m_symInspTitle, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-            m_symVerifyBadge = new MacStatusBadge(m_symInspCard, Wx("已校"), MacBadgeTone::Success, true);
+            m_symVerifyBadge = new MacStatusBadge(m_symInspCard, Wx("待审核"), MacBadgeTone::Warning, true);
             stRow->Add(m_symVerifyBadge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
             m_symRepartBtn = new MacToolbarButton(m_symInspCard, wxID_ANY, Wx("分区"),
@@ -322,7 +348,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
             });
             symReuseRow->Add(m_symViewPartsBtn, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-            m_symReuseNewPartBtn = new MacToolbarButton(m_symInspCard, wxID_ANY, Wx("复用建新料 +"),
+            m_symReuseNewPartBtn = new MacToolbarButton(m_symInspCard, wxID_ANY, Wx("关联封装与型号"),
                                                         MacIconId::None, MacButtonVariant::Capsule);
             m_symReuseNewPartBtn->SetMinHeightDip(26);
             m_symReuseNewPartBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
@@ -378,7 +404,8 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
                                                       MacIconId::DesignRules, MacButtonVariant::Capsule);
             m_symOpenNativeBtn->SetMinHeightDip(28);
             m_symOpenNativeBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-                if (m_host && !m_selectedSymId.empty()) m_host->OpenSymbolInNativeEditor(m_selectedSymId);
+                if (m_host && !m_host->OpenSymbolInNativeEditor(m_selectedSymId))
+                    setStatusMessage(Wx("无法加载符号，请检查库文件和引用"),true);
             });
             symActRow1->Add(m_symOpenNativeBtn, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(5));
 
@@ -502,17 +529,6 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         });
         fRow1->Add(m_fpMountSeg, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-        m_fpDensitySeg = new MacSegmentedControl(
-            m_globalFpPanel, wxID_ANY,
-            {{MacIconId::None, Wx("标准N"), {}}, {MacIconId::None, Wx("高密HD"), {}}, {MacIconId::None, Wx("全部"), {}}});
-        m_fpDensitySeg->SetSegmentMetricsDip(52, 25);
-        m_fpDensitySeg->SetSelectedIndex(0);
-        m_fpDensitySeg->SetOnChanged([this](int idx) {
-            m_fpDensity = (idx == 1) ? "HD" : (idx == 2 ? "ALL" : "N");
-            rebuildFootprintList();
-        });
-        fRow1->Add(m_fpDensitySeg, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
-
         m_fpFacetRowPanel = new wxPanel(m_globalFpPanel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxCLIP_CHILDREN);
         m_fpFacetRowSizer = new wxWrapSizer(wxHORIZONTAL, wxWRAPSIZER_DEFAULT_FLAGS);
         m_fpFacetRowPanel->SetSizer(m_fpFacetRowSizer);
@@ -544,7 +560,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         m_fpDensityBadge = new MacStatusBadge(m_fpInspCard, Wx("标准 N"), MacBadgeTone::Accent, false);
         fpTitleRow->Add(m_fpDensityBadge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(5));
 
-        m_fpVerifyBadge = new MacStatusBadge(m_fpInspCard, Wx("已校"), MacBadgeTone::Success, true);
+        m_fpVerifyBadge = new MacStatusBadge(m_fpInspCard, Wx("待审核"), MacBadgeTone::Warning, true);
         fpTitleRow->Add(m_fpVerifyBadge, 0, wxALIGN_CENTER_VERTICAL);
         inspSz->Add(fpTitleRow, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
 
@@ -663,7 +679,8 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
                                                  MacIconId::DesignRules, MacButtonVariant::Capsule);
         m_fpOpenNativeBtn->SetMinHeightDip(28);
         m_fpOpenNativeBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-            if (m_host && !m_selectedFpId.empty()) m_host->OpenFootprintInNativeEditor(m_selectedFpId);
+            if (m_host && !m_host->OpenFootprintInNativeEditor(m_selectedFpId))
+                setStatusMessage(Wx("无法加载封装，请检查库文件和引用"),true);
         });
         fpActRow1->Add(m_fpOpenNativeBtn, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(5));
 
@@ -681,17 +698,6 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         inspSz->Add(fpActRow1, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
 
         auto* fpActRow2 = new wxBoxSizer(wxHORIZONTAL);
-        m_fpVariantSeg = new MacSegmentedControl(
-            m_fpInspCard, wxID_ANY,
-            {{MacIconId::None, Wx("标准 N"), Wx("仅将当前选中封装切换为标准 N 密度（不影响左侧全局筛选）")},
-             {MacIconId::None, Wx("高密 HD"), Wx("仅将当前选中封装切换为高密 _HD 密度（不影响左侧全局筛选）")}});
-        m_fpVariantSeg->SetSegmentMetricsDip(58, 26);
-        m_fpVariantSeg->SetAccentHighlight(true);
-        m_fpVariantSeg->SetOnChanged([this](int idx) {
-            selectFootprintDensityVariant(idx == 1 ? "HD" : "N");
-        });
-        fpActRow2->Add(m_fpVariantSeg, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
-
         m_fpIpcWizardBtn = new MacToolbarButton(m_fpInspCard, wxID_ANY, Wx("IPC 向导"),
                                                 MacIconId::DesignRules, MacButtonVariant::Capsule);
         m_fpIpcWizardBtn->SetMinHeightDip(26);
@@ -910,6 +916,54 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         dualPrevRow->Add(m_partPreview, 1, wxEXPAND);
         pInspSz->Add(dualPrevRow, 2, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(10));
 
+        auto* symbolLinks=new wxBoxSizer(wxHORIZONTAL);
+        auto* currentSymbol=new wxStaticText(m_partInspCard,wxID_ANY,wxEmptyString,wxDefaultPosition,
+                                            wxDefaultSize,wxST_ELLIPSIZE_END);
+        currentSymbol->SetName("DeviceSymbolTitle");
+        symbolLinks->Add(currentSymbol,1,wxALIGN_CENTER_VERTICAL|wxRIGHT,FromDIP(6));
+        auto* symbolChoice=new MacToolbarButton(m_partInspCard,wxID_ANY,Wx("替换符号"),
+                                                 MacIconId::ChipIc,MacButtonVariant::Capsule);
+        symbolChoice->SetName("SelectDeviceSymbol");
+        symbolChoice->SetMinHeightDip(28);
+        symbolChoice->SetToolTip(Wx("选择或新建个人符号，也可恢复原符号。保留封装、3D 和型号规格。"));
+        symbolChoice->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){choosePartSymbol();});
+        auto* restore=new MacToolbarButton(m_partInspCard,wxID_ANY,Wx("恢复原符号"),
+                                          MacIconId::None,MacButtonVariant::Capsule);
+        restore->SetName("RestoreDeviceSymbol");
+        restore->SetMinHeightDip(28);
+        restore->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){
+            if (!m_host) return;
+            auto& db=m_host->GetPartsDatabase();
+            auto p=db.FindPartCopy(m_selectedPartId);
+            if (!p || db.OriginalSymbol(p->part_id).empty()) return;
+            std::string err;
+            if (!db.SetPreferredSymbol(p->part_id,p->symbol_lib_id,{},err))
+            {setStatusMessage(Wx(err),true);return;}
+            RefreshDatabaseViews();
+            ShowDeviceCenter({},p->part_id);
+            setStatusMessage(Wx("已恢复原符号 · 待复核"));
+        });
+        auto* use=new MacToolbarButton(m_partInspCard,wxID_ANY,Wx("使用副本"),
+                                       MacIconId::None,MacButtonVariant::PrimaryAccent);
+        use->SetName("ApplyPersonalDraft");use->SetMinHeightDip(28);
+        use->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){applyPersonalDraft();});
+        symbolLinks->Add(use,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,FromDIP(4));
+        use->Hide();
+        symbolLinks->Add(restore,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,FromDIP(4));
+        restore->Hide();
+        symbolLinks->Add(symbolChoice,0,wxALIGN_CENTER_VERTICAL);
+        for (bool model : {false,true})
+        {
+            auto* resource=new MacToolbarButton(m_partInspCard,wxID_ANY,Wx(model?"替换 3D":"替换封装"),
+                                                MacIconId::None,MacButtonVariant::Capsule);
+            resource->SetName(model?"ChangeDeviceModel":"ChangeDeviceFootprint");
+            resource->SetMinHeightDip(28);
+            resource->SetToolTip(Wx(model?"另存、替换或恢复当前型号的 3D 模型":"另存、编辑、替换或恢复当前型号的封装"));
+            resource->Bind(wxEVT_BUTTON,[this,model](wxCommandEvent&){choosePartResource(model);});
+            symbolLinks->Add(resource,0,wxALIGN_CENTER_VERTICAL|wxLEFT,FromDIP(4));
+        }
+        pInspSz->Add(symbolLinks,0,wxEXPAND|wxLEFT|wxRIGHT|wxTOP,FromDIP(8));
+
         // Symbol unit bar + Repartition dropdown
         m_partSymUnitBar   = new wxPanel(m_partInspCard, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxCLIP_CHILDREN);
         m_partSymUnitSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -924,7 +978,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         LixteenSetWindowFontRole(m_partInspTitle, LIXTEEN_FONT_ROLE::SECTION_TITLE, wxFONTWEIGHT_BOLD);
         nameRow->Add(m_partInspTitle, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-        m_partVerifyBadge = new MacStatusBadge(m_partInspCard, Wx("已校"), MacBadgeTone::Success, true);
+        m_partVerifyBadge = new MacStatusBadge(m_partInspCard, Wx("待审核"), MacBadgeTone::Warning, true);
         nameRow->Add(m_partVerifyBadge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
         m_partLrcBtn = new MacToolbarButton(m_partInspCard, wxID_ANY, Wx("核查"),
@@ -985,7 +1039,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         LixteenSetWindowFontRole(m_partMarketLbl, LIXTEEN_FONT_ROLE::BODY_SECONDARY);
         mktRow->Add(m_partMarketLbl, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
-        m_partRefreshQuoteBtn = new MacToolbarButton(m_partInspCard, wxID_ANY, Wx("刷新"),
+        m_partRefreshQuoteBtn = new MacToolbarButton(m_partInspCard, wxID_ANY, Wx("实时刷新"),
                                                      MacIconId::Refresh, MacButtonVariant::Ghost);
         m_partRefreshQuoteBtn->SetMinHeightDip(22);
         m_partRefreshQuoteBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { refreshMarketQuoteForSelectedPart(); });
@@ -1241,7 +1295,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         m_schAutoMatchBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { TriggerAutoMatchSchematicFromDb(); });
         actRow->Add(m_schAutoMatchBtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
-        m_schDensityToggleBtn = new MacToolbarButton(m_paramsPage, wxID_ANY, Wx("标准 ⇄ 高密 (_HD)"),
+        m_schDensityToggleBtn = new MacToolbarButton(m_paramsPage, wxID_ANY, Wx("迁移到标准封装"),
                                                      MacIconId::PcbBoard, MacButtonVariant::Capsule);
         m_schDensityToggleBtn->SetMinHeightDip(26);
         m_schDensityToggleBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { toggleDensityForSelectedSchRow(); });
@@ -1431,6 +1485,32 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         }
         else
         {
+            if (m_host)
+            {
+                m_linksBtn=new MacToolbarButton(this,wxID_ANY,Wx("资源关联"),
+                                                  MacIconId::ChipIc,MacButtonVariant::Capsule);
+                m_linksBtn->SetMinHeightDip(28);
+                m_linksBtn->SetName("DeviceResourceLinks");
+                m_linksBtn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){
+                    if (m_activeTab==3) { SelectMainTab(1); return; }
+                    const auto id=m_selectedPartId;
+                    SelectMainTab(3);
+                    m_center->Filter({},id);
+                });
+                footRow->Add(m_linksBtn,0,wxALIGN_CENTER_VERTICAL | wxRIGHT,FromDIP(6));
+                auto* sync=new MacToolbarButton(this,wxID_ANY,Wx("Vialeap 3D 库"),
+                                                MacIconId::SyncEco,MacButtonVariant::Capsule);
+                sync->SetMinHeightDip(28);
+                sync->SetName("LixteenSupplierSync");
+                sync->SetToolTip(Wx("在线补装缺失的立创模型，或检查并同步新版本"));
+                auto control=std::make_shared<ModelSyncControl>(*m_host,*sync,
+                    [this](const wxString& s,bool warn,bool ok){setStatusMessage(s,warn,ok);},
+                    [this]{updatePartInspector(false);});
+                sync->Bind(wxEVT_BUTTON,[control](wxCommandEvent&){control->toggle();});
+                sync->Bind(wxEVT_TIMER,[control](wxTimerEvent&){control->tick();},control->TimerId());
+                footRow->Add(sync,0,wxALIGN_CENTER_VERTICAL | wxRIGHT,FromDIP(6));
+            }
+
             m_ioJsonBtn = new MacToolbarButton(this, wxID_ANY, Wx("备份 / 导入..."),
                                                MacIconId::OpenFolder, MacButtonVariant::Capsule);
             m_ioJsonBtn->SetMinHeightDip(28);
@@ -1548,7 +1628,7 @@ LIXTEEN_PARTS_DB_DIALOG::LIXTEEN_PARTS_DB_DIALOG(wxWindow*               aParent
         }
         else
         {
-            SelectMainTab(1);  // Default Studio open -> 器件库!
+            SelectMainTab(1);
         }
     }
     else
@@ -1617,7 +1697,11 @@ void LIXTEEN_PARTS_DB_DIALOG::flushPendingSearchRefresh()
 
 void LIXTEEN_PARTS_DB_DIALOG::ensureActiveTabPopulated()
 {
-    if (m_activeTab == 0 && m_globalLibMode == 1 && !m_fpTabPopulated)
+    if (m_activeTab == 3 && m_center)
+    {
+        m_center->RefreshCatalog();
+    }
+    else if (m_activeTab == 0 && m_globalLibMode == 1 && !m_fpTabPopulated)
     {
         m_fpTabPopulated = true;
         rebuildFootprintDynamicFacets();
@@ -1652,10 +1736,10 @@ void LIXTEEN_PARTS_DB_DIALOG::joinWorker()
 
 void LIXTEEN_PARTS_DB_DIALOG::ensureTabSubtreeThemed(int aTabIndex)
 {
-    if (aTabIndex < 0 || aTabIndex > 2) return;
+    if (aTabIndex < 0 || aTabIndex > 3) return;
     if (m_tabSubtreeThemed[aTabIndex]) return;
     wxWindow* page = (aTabIndex == 0) ? m_footprintsPage
-                                      : ((aTabIndex == 1) ? m_partsPage : m_paramsPage);
+                                      : ((aTabIndex == 1) ? m_partsPage : (aTabIndex==3 ? static_cast<wxWindow*>(m_center) : m_paramsPage));
     if (!page) return;
     m_tabSubtreeThemed[aTabIndex] = true;
 
@@ -1677,7 +1761,7 @@ void LIXTEEN_PARTS_DB_DIALOG::ensureTabSubtreeThemed(int aTabIndex)
                 myBg = pal.subBarBg;
                 win->SetBackgroundColour(myBg);
             }
-            else if (win == m_footprintsPage || win == m_partsPage || win == m_paramsPage ||
+            else if (win == m_center || win == m_footprintsPage || win == m_partsPage || win == m_paramsPage ||
                      win == m_globalSymPanel || win == m_globalFpPanel || win == m_fpFacetRowPanel)
             {
                 myBg = pal.chromeBg;
@@ -1745,6 +1829,7 @@ void LIXTEEN_PARTS_DB_DIALOG::ensureTabSubtreeThemed(int aTabIndex)
         };
 
     themeWalk(page, pal.chromeBg);
+    if (aTabIndex==3 && m_center) m_center->SetTheme(m_dark);
     if (aTabIndex == 0)
     {
         if (m_symSearchCard) m_symSearchCard->SetCardColours(pal.surfaceBg, pal.btnCapsuleBorder);
@@ -1766,6 +1851,7 @@ void LIXTEEN_PARTS_DB_DIALOG::applyTheme(bool aDark)
     m_tabSubtreeThemed[0] = false;
     m_tabSubtreeThemed[1] = false;
     m_tabSubtreeThemed[2] = false;
+    m_tabSubtreeThemed[3] = false;
 
     const MacThemePalette pal = GetMacPalette(aDark);
     SetBackgroundColour(pal.chromeBg);
@@ -1776,7 +1862,7 @@ void LIXTEEN_PARTS_DB_DIALOG::applyTheme(bool aDark)
          node; node = node->GetNext())
     {
         wxWindow* ch = node->GetData();
-        if (!ch || ch == m_footprintsPage || ch == m_partsPage || ch == m_paramsPage)
+        if (!ch || ch == m_center || ch == m_footprintsPage || ch == m_partsPage || ch == m_paramsPage)
             continue;
         LixteenApplyUiFontToWindowTree(ch);
         SyncWindowSubtreeExplorerTheme(ch, aDark);
@@ -1837,36 +1923,27 @@ void LIXTEEN_PARTS_DB_DIALOG::selectVisualTab(int aVisualIndex)
 {
     if (m_mode == Mode::FootprintPicker)
     {
-        if (aVisualIndex == 0)
-        {
-            m_activeTab     = 0;
-            m_globalLibMode = 1;
-        }
-        else
-        {
-            m_activeTab = 1;
-        }
+        m_activeTab = aVisualIndex == 0 ? 0 : 1;
+        m_globalLibMode = 1;
     }
     else
     {
-        if (aVisualIndex == 0)
+        if (aVisualIndex == 2 && m_activeTab == 1 && m_host && !m_selectedPartId.empty())
         {
-            m_activeTab = 1;  // 器件库
+            // A second model can reuse the same lands. Refresh the preview even for an unchanged FPID.
+            const auto part = m_host->GetPartsDatabase().FindPartCopy(m_selectedPartId);
+            if (part && !part->footprint_id.empty())
+            {
+                m_selectedFpId = part->footprint_id;
+                m_fpTabPopulated = false;
+            }
         }
-        else if (aVisualIndex == 1)
+        if (aVisualIndex==1 || aVisualIndex==2)
         {
-            m_activeTab     = 0;
-            m_globalLibMode = 0;  // 符号库
+            m_globalLibMode=aVisualIndex-1;
+            m_activeTab=0;
         }
-        else if (aVisualIndex == 2)
-        {
-            m_activeTab     = 0;
-            m_globalLibMode = 1;  // 封装库
-        }
-        else
-        {
-            m_activeTab = 2;  // 工程 BOM
-        }
+        else m_activeTab=aVisualIndex==3 ? 2 : 1;
     }
     ensureActiveTabPopulated();
     updateGlobalLibSubMode();
@@ -1875,6 +1952,8 @@ void LIXTEEN_PARTS_DB_DIALOG::selectVisualTab(int aVisualIndex)
 
 void LIXTEEN_PARTS_DB_DIALOG::syncVisualTabSelection()
 {
+    if (m_mode == Mode::FootprintPicker && m_primaryCloseBtn)
+        m_primaryCloseBtn->Enable(m_activeTab == 1 ? !m_selectedPartId.empty() : !m_selectedFpId.empty());
     if (!m_mainTabs) return;
     int visIdx = 0;
     if (m_mode == Mode::FootprintPicker)
@@ -1883,9 +1962,7 @@ void LIXTEEN_PARTS_DB_DIALOG::syncVisualTabSelection()
     }
     else
     {
-        if (m_activeTab == 1) visIdx = 0;
-        else if (m_activeTab == 0) visIdx = (m_globalLibMode == 1) ? 2 : 1;
-        else visIdx = 3;
+        visIdx = m_activeTab==0 ? m_globalLibMode+1 : (m_activeTab==2 ? 3 : 0);
     }
     if (m_mainTabs->GetSelectedIndex() != visIdx)
     {
@@ -1893,9 +1970,20 @@ void LIXTEEN_PARTS_DB_DIALOG::syncVisualTabSelection()
     }
 }
 
+void LIXTEEN_PARTS_DB_DIALOG::ShowDeviceCenter(const std::string& category, const std::string& query)
+{
+    if (m_mode!=Mode::Studio || !m_host) return;
+    if (category.empty() && query.empty()) { SelectMainTab(1); return; }
+    // An explicit link must not inherit hidden limits from a previous search.
+    if (!query.empty() && m_host->GetPartsDatabase().FindPart(query))
+        m_selectedPartId=query;
+    SetPartFilter(category,false,query);
+    SelectMainTab(1);
+}
+
 void LIXTEEN_PARTS_DB_DIALOG::SelectMainTab(int aTabIndex)
 {
-    const int maxTab = (m_mode == Mode::FootprintPicker) ? 1 : 2;
+    const int maxTab = (m_mode == Mode::FootprintPicker) ? 1 : (m_center ? 3 : 2);
     m_activeTab      = std::clamp(aTabIndex, 0, maxTab);
     ensureActiveTabPopulated();
     syncVisualTabSelection();
@@ -1923,20 +2011,29 @@ void LIXTEEN_PARTS_DB_DIALOG::updateGlobalLibSubMode()
 void LIXTEEN_PARTS_DB_DIALOG::updateActiveTabLayout()
 {
     ensureTabSubtreeThemed(m_activeTab);
+    if (m_center) m_center->Show(m_activeTab==3);
+    if (m_linksBtn)
+    {
+        m_linksBtn->Show(m_activeTab==1 || m_activeTab==3);
+        m_linksBtn->SetLabel(Wx(m_activeTab==3 ? "返回器件库" : "资源关联"));
+        m_linksBtn->SetToolTip(Wx(m_activeTab==3 ? "返回原来的筛选结果和选中器件" :
+            "查看引脚对应、共用资源与采购渠道，或只读打开候选包"));
+    }
     if (m_footprintsPage) m_footprintsPage->Show(m_activeTab == 0);
     if (m_partsPage) m_partsPage->Show(m_activeTab == 1);
     if (m_paramsPage) m_paramsPage->Show(m_activeTab == 2 && m_mode == Mode::Studio);
 
-    if (m_exportBomBtn) m_exportBomBtn->Show(m_mode == Mode::Studio);
+    if (m_exportBomBtn) m_exportBomBtn->Show(m_mode == Mode::Studio && m_activeTab!=3);
     if (m_applySchBtn) m_applySchBtn->Show(m_mode == Mode::Studio && m_activeTab == 2);
     if (m_applySyncPcbBtn) m_applySyncPcbBtn->Show(m_mode == Mode::Studio && m_activeTab == 2);
 
+    if (m_dbBadge) m_dbBadge->Show(m_activeTab!=3);
     if (m_host && m_dbBadge)
     {
         const auto& db = m_host->GetPartsDatabase();
         m_dbBadge->SetBadge(
             Wx(std::to_string(db.TotalPartCount()) + " 器件 · " +
-               std::to_string(db.TotalSymbolCount()) + " 符号 · " +
+               std::to_string(CenterSymbolCount(db)) + " 符号 · " +
                std::to_string(db.TotalFootprintCount()) + " 封装"),
             db.IsSqliteBacked() ? MacBadgeTone::Success : MacBadgeTone::Warning, true);
     }
@@ -1961,7 +2058,24 @@ void LIXTEEN_PARTS_DB_DIALOG::openImportNewMenu()
 
     addAction("立创商城浏览与导入...", MacIconId::SmartImport, [this]() { openLcscBrowserDialog(); });
     addAction("立创编号直导...", MacIconId::ChipIc, [this]() { openLcscImportDialog(); });
-    addAction("工程一键入库...", MacIconId::OpenFolder, [this]() { openProjectIngestDialog(); });
+    if (m_center)
+    {
+        auto files=[this](bool full) {
+            const auto id=ImportCandidateFiles(this,m_host->GetPartsDatabase(),full);
+            if (id.empty()) return;
+            RefreshDatabaseViews();
+            if (m_host->GetPartsDatabase().FindPart(id))
+                ShowDeviceCenter({},id);
+            else
+            {
+                SelectMainTab(3);
+                m_center->Filter({},id);
+            }
+        };
+        addAction("外部 EDA · 符号与封装预审…",MacIconId::OpenFolder,[files]{files(true);});
+        addAction("单独导入封装与模型…",MacIconId::OpenFolder,[files]{files(false);});
+    }
+    addAction("旧版工程批量入库…", MacIconId::OpenFolder, [this]() { openProjectIngestDialog(); });
     addAction("规格书建库...", MacIconId::DocumentSheet, [this]() { openDatasheetAiDialog(); });
     {
         LixteenMenuEntry sep;
@@ -2149,7 +2263,7 @@ void LIXTEEN_PARTS_DB_DIALOG::openLrcVerifyDialog(const std::string& aPartId,
     if (ShowLrcVerifyAndSignOffModal(this, m_host, req))
     {
         RefreshDatabaseViews();
-        setStatusMessage(Wx("已完成人工校验签核"));
+        setStatusMessage(Wx("已刷新审核状态，仅 L4 可进入正式库"));
     }
 }
 

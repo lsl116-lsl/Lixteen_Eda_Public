@@ -572,6 +572,13 @@ public:
                                           std::string&                             aOutPartId,
                                           std::filesystem::path&                   aOutSymLibPath,
                                           std::string*                             aOutErr = nullptr);
+    bool GenerateAndRegisterTabularSymbol(const lixteen::library::SymbolTableSpec& aSpec,
+                                          bool                                     aWriteToProjectLib,
+                                          std::string&                             aOutSymLibId,
+                                          std::string&                             aOutPartId,
+                                          std::filesystem::path&                   aOutSymLibPath,
+                                          std::string*                             aOutErr,
+                                          bool                                     aSymbolOnly);
     bool WritebackSchematicPartToLocalDb(const lixteen::library::SchematicComponentSyncInput& aInput,
                                          std::string*                                         aOutStatus = nullptr);
     void PromptPlaceSchematicDiffPair();

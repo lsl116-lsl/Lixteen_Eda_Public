@@ -1108,7 +1108,15 @@ void SCH_EDIT_FRAME::lixteenHandleSchSearchLocateMail( std::string& payload, boo
             aHandled = true;
             EnsureSchGraphReady( this );
             nlohmann::json listArr = nlohmann::json::array();
-            std::set<std::string> seenKeys;
+            // A multi-unit package has one BOM row. The screen spatial index
+            // can return a different first unit after undo or reload.
+            struct Package
+            {
+                size_t                     row;
+                std::map<int, std::string> units;
+                std::set<wxString>         numbers;
+            };
+            std::map<std::string, Package> packages;
 
             if( m_schematic )
             {
@@ -1136,7 +1144,10 @@ void SCH_EDIT_FRAME::lixteenHandleSchSearchLocateMail( std::string& payload, boo
                                 ( !refStr.empty() && refStr.find( '?' ) == std::string::npos )
                                         ? refStr
                                         : ( "uuid:" + uuidStr );
-                        if( !seenKeys.insert( dedupKey ).second )
+                        auto [pos, first] = packages.try_emplace( dedupKey, Package{ listArr.size(), {}, {} } );
+                        auto& package = pos->second;
+                        const bool multi = sym->IsMultiUnit();
+                        if( !first && !multi )
                             continue;
 
                         std::string lcscPart;
@@ -1180,7 +1191,7 @@ void SCH_EDIT_FRAME::lixteenHandleSchSearchLocateMail( std::string& payload, boo
                                 partIdStr = fVal;
                         }
 
-                        listArr.push_back( {
+                        nlohmann::json row = {
                             { "uuid", uuidStr },
                             { "ref", refStr },
                             { "sheet_name", sheetName },
@@ -1199,7 +1210,43 @@ void SCH_EDIT_FRAME::lixteenHandleSchSearchLocateMail( std::string& payload, boo
                             { "dnp", sym->GetDNP( &sheetPath ) },
                             { "exclude_from_bom", sym->GetExcludedFromBOM( &sheetPath ) },
                             { "exclude_from_board", sym->GetExcludedFromBoard( &sheetPath ) },
-                        } );
+                        };
+
+                        if( !multi )
+                        {
+                            listArr.push_back( std::move( row ) );
+                            continue;
+                        }
+
+                        const int unit = sym->GetUnitSelection( &sheetPath );
+                        bool conflict = false;
+                        bool selected = sym->IsSelected();
+                        if( first )
+                            listArr.push_back( row );
+                        else
+                        {
+                            const auto& prior = listArr[package.row];
+                            selected |= prior.value( "is_selected", false );
+                            conflict = prior.value( "unit_conflict", false ) || package.units.empty()
+                                       || package.units.contains( unit );
+                            for( auto key : { "lib_id", "part_id", "footprint", "mpn", "value",
+                                              "manufacturer", "lcsc_part", "dnp" } )
+                                conflict |= row.at( key ) != prior.at( key );
+                        }
+
+                        package.units.emplace( unit, uuidStr );
+                        for( SCH_PIN* pin : sym->GetPins( &sheetPath ) )
+                            package.numbers.insert( pin->GetNumber() );
+
+                        auto& entry = listArr[package.row];
+                        if( unit == package.units.begin()->first )
+                            entry = std::move( row );
+                        entry["pin_count"] = package.numbers.size();
+                        entry["is_selected"] = selected;
+                        entry["unit_conflict"] = conflict;
+                        auto& ids = entry["unit_uuids"] = nlohmann::json::array();
+                        for( const auto& [number, id] : package.units )
+                            ids.push_back( id );
                     }
                 }
             }

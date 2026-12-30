@@ -1163,7 +1163,7 @@ std::vector<SpotlightCommandItem> BuildSpotlightCommandCatalog(
         [aHost]() { aHost->ShowShortcutsDialog(); }
     });
     items.push_back({
-        "library.parts_db", "封装与器件库", "打开统一封装与元器件数据库中心 (分离浮动窗口 · 可连续放置)...",
+        "library.parts_db", "封装与器件库", "打开器件中心 · 搜索型号、符号、封装与 3D...",
         "footprint library database package lcsc mpn bom 封装库 元器件 数据库 选型 分离",
         aHost->GetEffectiveShortcut("lixteen.open_parts_db"), MacIconId::PcbBoard,
         [aHost]() { aHost->OpenPartsDatabaseDialog("parts"); }
@@ -1217,8 +1217,8 @@ std::vector<SpotlightCommandItem> BuildSpotlightCommandCatalog(
         [aHost]() { (void)aHost->ForceRematchActiveSchematicByValueAndFootprint(false); }
     });
     items.push_back({
-        "sch.toggle_hd_density", "原理图效率", "选中器件一键切换标准 / 高密 (_HD) 封装 (BOM 自动合并)",
-        "high density hd ipc-l compact footprint toggle 高密 封装 切换 焊盘",
+        "sch.toggle_hd_density", "原理图效率", "将选中的旧版内置封装迁移到标准版",
+        "legacy HD migrate footprint 高密 旧版 封装 迁移 标准 焊盘",
         "", MacIconId::PcbBoard,
         [aHost]() { (void)aHost->ToggleSelectedSchematicFootprintDensity(); }
     });

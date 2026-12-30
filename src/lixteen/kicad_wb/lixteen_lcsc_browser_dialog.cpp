@@ -2,6 +2,7 @@
 #include "kicad_wb/lixteen_lcsc_import_dialog.h"
 #include "kicad_wb/lixteen_pdf_viewer_dialog.h"
 #include "kicad_wb/lixteen_safe_open.h"
+#include "kicad_wb/lixteen_connector_review.h"
 #include "kicad_wb/lixteen_webview_shared.h"
 #include "kicad_wb/lixteen_workbench_host.h"
 #include "kicad_wb/lixteen_wx_util.h"
@@ -688,6 +689,7 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::setStatus(const wxString& aMsg, bool aWarn, bo
     const auto pal = GetMacPalette(m_themeMode);
     m_statusLbl->SetForegroundColour(aWarn ? pal.statusAmber : (aSuccess ? pal.statusGreen : pal.textSecondary));
     m_statusLbl->SetLabel(aMsg);
+    m_statusLbl->SetToolTip(aMsg);
 }
 
 void LIXTEEN_LCSC_BROWSER_DIALOG::setBusyUi(bool aBusy)
@@ -1255,19 +1257,13 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onImportDetectedPart()
                 if (self->m_viewPdfBtn) self->m_viewPdfBtn->Enable(true);
             }
 
-            // Deterministic LRC pre-check before commit
-            const auto lrc = library::AuditLibraryItemLrc(
-                fetched.kicad_sym_entry, fetched.kicad_mod_text,
-                fetched.standardized_fp.fp_name, fetched.category,
-                {}, "lcsc");
-
             library::LcscImportOptions commitOpts;
             commitOpts.download_3d                    = true;
             commitOpts.reuse_existing_footprint       = true;
             commitOpts.reuse_only_standard_small_fp   = true;
             commitOpts.preserve_original_lcsc_symbol  = true;
-            const auto res = library::CommitLcscImportToLibrary(
-                fetched, self->m_host->GetPartsDatabase(),
+            const auto res = CommitSingleLcscItem(
+                self, fetched, self->m_host->GetPartsDatabase(),
                 self->m_host->GetUserLibraryRoot(), commitOpts);
             if (!res.ok)
             {
@@ -1289,8 +1285,6 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onImportDetectedPart()
                 self->m_host->SyncAndBroadcastLibraryMutation(
                     std::string(library::kLxFpUser), false, false);
             }
-            (void)self->m_host->GetPartsDatabase().SetPartVerifyStatus(
-                res.part_id, lrc.recommended_verify_status, lrc.summary);
             self->m_host->RefreshAllPartsLibraryViews();
 
             self->m_didMutate          = true;
@@ -1300,23 +1294,9 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onImportDetectedPart()
             self->refreshDetectedImportBadge();
             self->syncBatchSelectionToWebView();
 
-            std::string msg = "✓ 导入成功: " + res.part_id + " (" + res.footprint_fpid + ")";
-            msg += fetched.used_original_lcsc_footprint ? " · 1:1立创封装" : " · 标准小封装";
-            if (fetched.used_original_lcsc_symbol)
-            {
-                msg += " · 1:1立创符号";
-                if (fetched.symbol_unit_count > 1)
-                    msg += "(" + std::to_string(fetched.symbol_unit_count) + "单元)";
-            }
-            if (fetched.has_real_3d_model)
-            {
-                msg += !fetched.model_3d_step_text.empty() ? " · STEP" : " · WRL";
-            }
-            if (lrc.error_count > 0 || lrc.warning_count > 0)
-            {
-                msg += " · LRC " + std::to_string(lrc.error_count) + "错/" + std::to_string(lrc.warning_count) + "警";
-            }
-            self->setStatus(Wx(msg), lrc.error_count > 0, lrc.error_count == 0);
+            self->setStatus(Wx((res.reused_existing_footprint ? "已复用 " : "已导入 ") + res.footprint_fpid +
+                               " · 待核查，悬停查看详情"), false, true);
+            ShowLcscReviewStatus(self->m_statusLbl, self->m_host->GetPartsDatabase(), res);
         });
     });
 }
@@ -1369,7 +1349,23 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onBatchImportChecked()
                 fetched.ok    = false;
                 fetched.error = "拉取异常";
             }
+            const bool refused = !fetched.ok &&
+                (fetched.error.find("HTTP 403") != std::string::npos ||
+                 fetched.error.find("HTTP 429") != std::string::npos);
             results.emplace_back(code, std::move(fetched));
+            if (refused)
+            {
+                // Keep unattempted rows selected. Do not continue fetching
+                // component data after a refusal on the model service.
+                const auto reason = results.back().second.error;
+                for (++i; i < codes.size(); ++i)
+                {
+                    library::LcscFetchedComponent pending;
+                    pending.error = "本批暂停，尚未请求。 " + reason;
+                    results.emplace_back(codes[i], std::move(pending));
+                }
+                break;
+            }
         }
 
         if (alive->IsCancelled()) return;
@@ -1392,25 +1388,25 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onBatchImportChecked()
             commitOpts.preserve_original_lcsc_symbol  = true;
             commitOpts.overwrite_existing_part        = true;
 
+            LcscBatchReview review;
             for (const auto& [code, fetched] : results)
             {
                 if (!fetched.ok)
                 {
+                    review.Reject(code, fetched.error);
                     ++failCnt;
                     continue;
                 }
-                const auto lrc = library::AuditLibraryItemLrc(
-                    fetched.kicad_sym_entry, fetched.kicad_mod_text,
-                    fetched.standardized_fp.fp_name, fetched.category,
-                    {}, "lcsc");
-                const auto res = library::CommitLcscImportToLibrary(
+                const auto res = library::CommitLcscCandidate(
                     fetched, self->m_host->GetPartsDatabase(),
                     self->m_host->GetUserLibraryRoot(), commitOpts);
                 if (!res.ok)
                 {
+                    review.Reject(code, res.error);
                     ++failCnt;
                     continue;
                 }
+                if (res.reused_existing_footprint) ++review.reused;
                 if (!res.saved_sym_lib_path.empty())
                 {
                     symTouched  = true;
@@ -1421,8 +1417,6 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onBatchImportChecked()
                     fpTouched = true;
                     lastFpDir = res.saved_mod_path.parent_path();
                 }
-                (void)self->m_host->GetPartsDatabase().SetPartVerifyStatus(
-                    res.part_id, lrc.recommended_verify_status, lrc.summary);
                 self->m_didMutate          = true;
                 self->m_lastImportedPartId = res.part_id;
                 importedCodes.push_back(code);
@@ -1471,9 +1465,10 @@ void LIXTEEN_LCSC_BROWSER_DIALOG::onBatchImportChecked()
             self->refreshDetectedImportBadge();
             self->updateBatchBarUi();
             self->syncBatchSelectionToWebView();
-            std::string summary = "✓ 批量导入成功 " + std::to_string(okCnt) + " 项";
-            if (failCnt > 0) summary += "，失败 " + std::to_string(failCnt) + " 项（未成功项仍保留勾选）";
+            const auto summary = review.Summary(okCnt, failCnt);
             self->setStatus(Wx(summary), failCnt > 0, okCnt > 0 && failCnt == 0);
+            if (self->m_statusLbl && !review.reasons.empty())
+                self->m_statusLbl->SetToolTip(Wx(review.reasons));
         });
     });
 }

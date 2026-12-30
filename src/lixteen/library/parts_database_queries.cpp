@@ -1,3 +1,4 @@
+#include "library/lcsc_model.h"
 #include "library/parts_database_internal.h"
 #include "lixteen/agent/sch_synthesis.h"
 #include "lixteen/fab/fab_exporter.h"
@@ -46,6 +47,14 @@
 
 namespace lixteen::library
 {
+
+// Only the validated ledger can produce "verified", even for old cached rows.
+static std::string_view reviewStatus(bool formal, std::string_view stored)
+{
+    if (formal) return "verified";
+    return stored=="error" ? "error" : "unverified";
+}
+
 using namespace lixteen::library::db_detail;
 
 namespace
@@ -757,6 +766,7 @@ std::vector<SymbolRecord> PartsDatabase::querySymbolsLocked(const SymbolFilterQu
     const auto tokens = SplitSearchTokens(q.search_query);
     const std::string qCatLow = ToLowerAscii(TrimAscii(q.category));
     const std::string qSrcLow = ToLowerAscii(TrimAscii(q.source_kind));
+    const auto formal = formalIdsLocked('s');
     const std::string qVerLow = ToLowerAscii(TrimAscii(q.verify_status));
     const std::string qSort   = ToLowerAscii(TrimAscii(q.sort_mode));
 
@@ -785,7 +795,7 @@ std::vector<SymbolRecord> PartsDatabase::querySymbolsLocked(const SymbolFilterQu
             }
         }
         if (!qSrcLow.empty() && ToLowerAscii(s.source_kind) != qSrcLow) continue;
-        if (!qVerLow.empty() && ToLowerAscii(s.verify_status.empty() ? "verified" : s.verify_status) != qVerLow) continue;
+        if (!qVerLow.empty() && reviewStatus(formal.count(s.symbol_id) != 0, s.verify_status) != qVerLow) continue;
         if (q.multi_unit_only && s.unit_count <= 1) continue;
         if (!tokens.empty())
         {
@@ -796,6 +806,7 @@ std::vector<SymbolRecord> PartsDatabase::querySymbolsLocked(const SymbolFilterQu
             if (!ContainsAllTokens(hay, tokens)) continue;
         }
         out.push_back(s);
+        out.back().verify_status = reviewStatus(formal.count(out.back().symbol_id) != 0, out.back().verify_status);
     }
 
     if (qSort == "recent")
@@ -984,6 +995,12 @@ std::vector<FootprintRecord> PartsDatabase::QueryFootprints(const FootprintFilte
 std::vector<FootprintRecord> PartsDatabase::queryFootprintsLocked(const FootprintFilterQuery& q) const
 {
     const auto tokens = SplitSearchTokens(q.search_query);
+    const auto exactCode = ToLowerAscii(TrimAscii(q.search_query));
+    const bool chipCode = (exactCode.starts_with("r_") || exactCode.starts_with("c_") ||
+                           exactCode.starts_with("l_") || exactCode.starts_with("led_")) &&
+                          exactCode.size() == exactCode.find('_') + 5 &&
+                          exactCode.find_first_not_of("0123456789", exactCode.find('_')+1) == std::string::npos;
+    const auto formal = formalIdsLocked('f');
     const std::string qVerLow = ToLowerAscii(TrimAscii(q.verify_status));
     const std::string qSort   = ToLowerAscii(TrimAscii(q.sort_mode));
     std::vector<FootprintRecord> out;
@@ -991,6 +1008,8 @@ std::vector<FootprintRecord> PartsDatabase::queryFootprintsLocked(const Footprin
 
     for (const auto& f : m_footprints)
     {
+        if (chipCode && ToLowerAscii(f.footprint_id) != exactCode &&
+            ToLowerAscii(StripLibPrefix(f.kicad_fpid)) != exactCode) continue;
         if (!FootprintMatchesComponentFilter(f, q.comp_filter))
         {
             continue;
@@ -1032,25 +1051,16 @@ std::vector<FootprintRecord> PartsDatabase::queryFootprintsLocked(const Footprin
         {
             continue;
         }
-        if (!qVerLow.empty() && ToLowerAscii(f.verify_status.empty() ? "verified" : f.verify_status) != qVerLow)
+        if (!qVerLow.empty() && reviewStatus(formal.count(f.footprint_id) != 0, f.verify_status) != qVerLow)
         {
             continue;
         }
         const std::string qDens = ToLowerAscii(TrimAscii(q.density_tier));
         const std::string fDens = ToLowerAscii(f.density_tier.empty() ? ExtractFootprintDensityTier(f.footprint_id) : f.density_tier);
-        if (qDens.empty())
-        {
-            // Default listing shows standard (N) footprints to avoid doubling every row; pass "ALL" or "HD" to inspect high-density variants
-            if (fDens != "n" && q.search_query.find("hd") == std::string::npos && q.search_query.find("HD") == std::string::npos)
-            {
-                continue;
-            }
-        }
-        else if (qDens != "all" && fDens != qDens)
-        {
-            continue;
-        }
-        if (q.has_3d_only && f.model_3d_path.empty() && f.source_kind != "builtin")
+        if (fDens == "hd" || ExtractFootprintDensityTier(f.footprint_id) == "HD" ||
+            ExtractFootprintDensityTier(f.kicad_fpid) == "HD") continue;
+        if (!qDens.empty() && qDens != "all" && fDens != qDens) continue;
+        if (q.has_3d_only && f.model_3d_path.empty() && (f.source_kind != "builtin" || f.footprint_id == "TestPoint_Pad_D1.5mm" || f.pin_count == 0))
         {
             continue;
         }
@@ -1066,6 +1076,7 @@ std::vector<FootprintRecord> PartsDatabase::queryFootprintsLocked(const Footprin
             }
         }
         out.push_back(f);
+        out.back().verify_status = reviewStatus(formal.count(out.back().footprint_id) != 0, out.back().verify_status);
     }
 
     if (qSort == "recent")
@@ -1137,6 +1148,7 @@ std::vector<PartRecord> PartsDatabase::queryPartsLocked(const PartFilterQuery& q
     const std::string pkgNorm = NormalizePackageToken(StripFootprintDensitySuffix(q.package_code));
     const std::string qCatLow = ToLowerAscii(TrimAscii(q.category));
     const std::string qTagLow = ToLowerAscii(TrimAscii(q.spec_tag));
+    const auto formal = formalIdsLocked('p');
     const std::string qVerLow = ToLowerAscii(TrimAscii(q.verify_status));
     const std::string qSrcLow = ToLowerAscii(TrimAscii(q.sync_source));
     const std::string qVinLow = ToLowerAscii(TrimAscii(q.vin_filter));
@@ -1264,7 +1276,11 @@ std::vector<PartRecord> PartsDatabase::queryPartsLocked(const PartFilterQuery& q
         if (q.min_efficiency_pct > 0.0 && p.efficiency_pct + 1e-6 < q.min_efficiency_pct) continue;
         if (q.max_tolerance_pct > 0.0 && (p.tolerance_pct <= 0.0 || p.tolerance_pct > q.max_tolerance_pct + 1e-6)) continue;
         if (q.min_temp_max_c > 0 && p.temp_max_c < q.min_temp_max_c) continue;
-        if (q.max_height_mm > 0.0 && (p.height_mm <= 0.0 || p.height_mm > q.max_height_mm + 1e-4)) continue;
+        if (q.max_height_mm > 0.0)
+        {
+            const auto h=SelectionHeight(p);
+            if (h.kind==HeightKind::Reference || h.mm<=0 || h.mm>q.max_height_mm+1e-4) continue;
+        }
         if (!qVinLow.empty() && !vinRangeCoversFilter(p.vin_range, qVinLow)) continue;
         if (!qVoutLow.empty())
         {
@@ -1279,7 +1295,7 @@ std::vector<PartRecord> PartsDatabase::queryPartsLocked(const PartFilterQuery& q
             }
         }
         if (q.max_ripple_mv > 0.0 && (p.ripple_mv <= 0.0 || p.ripple_mv > q.max_ripple_mv + 1e-4)) continue;
-        if (!qVerLow.empty() && ToLowerAscii(p.verify_status.empty() ? "verified" : p.verify_status) != qVerLow) continue;
+        if (!qVerLow.empty() && reviewStatus(formal.count(p.part_id) != 0, p.verify_status) != qVerLow) continue;
         if (!qSrcLow.empty() && ToLowerAscii(p.sync_source.empty() ? "builtin" : p.sync_source) != qSrcLow) continue;
         if (!qTagLow.empty())
         {
@@ -1372,8 +1388,8 @@ std::vector<PartRecord> PartsDatabase::queryPartsLocked(const PartFilterQuery& q
     else if (qSort == "height_asc")
     {
         std::stable_sort(scored.begin(), scored.end(), [&](const ScoredPart& a, const ScoredPart& b) {
-            const double ha = (m_parts[a.idx].height_mm > 0.0) ? m_parts[a.idx].height_mm : 1e9;
-            const double hb = (m_parts[b.idx].height_mm > 0.0) ? m_parts[b.idx].height_mm : 1e9;
+            const double ha = (SelectionHeight(m_parts[a.idx]).mm > 0.0) ? SelectionHeight(m_parts[a.idx]).mm : 1e9;
+            const double hb = (SelectionHeight(m_parts[b.idx]).mm > 0.0) ? SelectionHeight(m_parts[b.idx]).mm : 1e9;
             if (std::abs(ha - hb) > 1e-4) return ha < hb;
             return m_parts[a.idx].part_id < m_parts[b.idx].part_id;
         });
@@ -1406,6 +1422,7 @@ std::vector<PartRecord> PartsDatabase::queryPartsLocked(const PartFilterQuery& q
     for (const auto& sp : scored)
     {
         out.push_back(m_parts[sp.idx]);
+        out.back().verify_status = reviewStatus(formal.count(out.back().part_id) != 0, out.back().verify_status);
     }
     return out;
 }
@@ -1438,6 +1455,52 @@ const FootprintRecord* PartsDatabase::FindFootprint(std::string_view id_or_fpid_
 {
     std::shared_lock<std::shared_mutex> lk(m_mutex);
     return findFootprintLocked(id_or_fpid_or_code);
+}
+
+std::optional<FootprintRecord> PartsDatabase::FindExactFootprint(std::string_view key) const
+{
+    const auto id = TrimAscii(key);
+    if (id.empty()) return std::nullopt;
+    std::shared_lock lock(m_mutex);
+    const FootprintRecord* hit = nullptr;
+    for (const auto& fp : m_footprints)
+    {
+        if (fp.footprint_id != id && fp.kicad_fpid != id) continue;
+        if (hit) return std::nullopt; // ambiguous identity
+        hit = &fp;
+    }
+    return hit ? std::optional(*hit) : std::nullopt;
+}
+
+std::optional<FootprintRecord> PartsDatabase::FindDensityVariant(
+    std::string_view key, std::string_view tier) const
+{
+    // Historical builtin names only. No approximate package matching or reverse migration.
+    if (tier != "N" || !key.ends_with("_HD")) return std::nullopt;
+        static const std::set<std::string> legacyIds = {
+            "R_0201", "C_0201", "L_0201", "R_0402", "C_0402", "L_0402", "LED_0402",
+            "R_0603", "C_0603", "L_0603", "LED_0603",
+            "R_0805", "C_0805", "L_0805", "C_1206", "R_1206", "L_1206", "L_1210",
+            "L_PWR_2016", "L_PWR_2520", "L_PWR_3015",
+            "D_SOD123", "SOD-323", "SOT-23-3", "SOT-23-5", "SOT-23-6",
+            "SOIC-8", "SOIC-16", "MSOP-8", "DFN-8", "TSSOP-16", "TSSOP-20",
+            "QFN-16", "QFN-24", "QFN-32", "QFN-56", "LQFP-48", "LQFP-64", "LQFP-100",
+            "BGA-64", "BGA-81", "BGA-100", "BGA-144", "BGA-256"
+        };
+    const auto base = key.substr(0, key.size()-3);
+    std::shared_lock lock(m_mutex);
+    const FootprintRecord* target = nullptr;
+    for (const auto& fp : m_footprints)
+    {
+        if ((key == fp.footprint_id || key == fp.kicad_fpid) && fp.source_kind != "builtin")
+            return std::nullopt;
+        if (fp.footprint_id != base && fp.kicad_fpid != base) continue;
+        if (target || fp.source_kind != "builtin" || fp.density_tier != "N" ||
+            !legacyIds.count(fp.footprint_id) || fp.kicad_fpid.empty())
+            return std::nullopt;
+        target = &fp;
+    }
+    return target ? std::optional(*target) : std::nullopt;
 }
 
 std::optional<FootprintRecord> PartsDatabase::FindFootprintCopy(std::string_view id_or_fpid_or_code) const
@@ -2130,7 +2193,7 @@ std::vector<FacetGroup> PartsDatabase::ComputePartFacets(const PartFilterQuery& 
         if (!p.vout_range.empty()) ++voutCounts[p.vout_range];
         const std::string src = p.sync_source.empty() ? "builtin" : p.sync_source;
         ++srcCounts[src];
-        const std::string ver = p.verify_status.empty() ? "verified" : p.verify_status;
+        const std::string ver = p.verify_status.empty() ? "unverified" : p.verify_status;
         ++verCounts[ver];
 
         if (p.voltage_rating_v > 0.0)
@@ -2168,13 +2231,14 @@ std::vector<FacetGroup> PartsDatabase::ComputePartFacets(const PartFilterQuery& 
             tempBuckets[p.temp_max_c].first = static_cast<double>(p.temp_max_c);
             ++tempBuckets[p.temp_max_c].second;
         }
-        if (p.height_mm > 0.0)
+        if (const auto h=SelectionHeight(p); h.mm>0 && h.kind!=HeightKind::Reference)
         {
-            if (p.height_mm <= 0.8 + 1e-4) ++h08;
-            if (p.height_mm <= 1.0 + 1e-4) ++h10;
-            if (p.height_mm <= 1.5 + 1e-4) ++h15;
-            if (p.height_mm <= 2.0 + 1e-4) ++h20;
-            if (p.height_mm <= 5.0 + 1e-4) ++h50;
+            const auto height=h.mm;
+            if (height <= 0.8 + 1e-4) ++h08;
+            if (height <= 1.0 + 1e-4) ++h10;
+            if (height <= 1.5 + 1e-4) ++h15;
+            if (height <= 2.0 + 1e-4) ++h20;
+            if (height <= 5.0 + 1e-4) ++h50;
         }
         if (!p.vin_range.empty())
         {
@@ -2323,11 +2387,11 @@ std::vector<FacetGroup> PartsDatabase::ComputePartFacets(const PartFilterQuery& 
     }
 
     // Verification status facet (only show when unverified or error rows exist)
-    if (verCounts.size() > 1 || verCounts["unverified"] > 0 || verCounts["error"] > 0)
+    if (!scoped.empty())
     {
         FacetGroup vg{"verify_status", "核查", {}};
-        if (verCounts["verified"] > 0) vg.options.push_back({"verified", "已校验", verCounts["verified"], 1.0});
-        if (verCounts["unverified"] > 0) vg.options.push_back({"unverified", "待核查", verCounts["unverified"], 2.0});
+        vg.options.push_back({"verified", "L4 正式库", verCounts["verified"], 1.0});
+        if (verCounts["unverified"] > 0) vg.options.push_back({"unverified", "待审核", verCounts["unverified"], 2.0});
         if (verCounts["error"] > 0) vg.options.push_back({"error", "异常", verCounts["error"], 3.0});
         pushIfNonEmpty(std::move(vg));
     }
@@ -2350,20 +2414,16 @@ std::vector<FacetGroup> PartsDatabase::ComputeFootprintFacets(const FootprintFil
     std::map<std::string, int> mountCounts, srcCounts, verCounts;
     std::map<int, int>         pinCounts;
     std::map<int, std::pair<double, int>> pitchBuckets;
-    int densN = 0, densHd = 0, has3d = 0, h10 = 0, h15 = 0, h20 = 0, h50 = 0;
+    int has3d = 0, h10 = 0, h15 = 0, h20 = 0, h50 = 0;
 
     for (const auto& f : scoped)
     {
         if (!f.mount_type.empty()) ++mountCounts[f.mount_type];
         if (!f.source_kind.empty()) ++srcCounts[f.source_kind];
-        const std::string ver = f.verify_status.empty() ? "verified" : f.verify_status;
+        const std::string ver = f.verify_status.empty() ? "unverified" : f.verify_status;
         ++verCounts[ver];
 
-        const std::string d = ToLowerAscii(f.density_tier.empty() ? ExtractFootprintDensityTier(f.footprint_id) : f.density_tier);
-        if (d == "hd") ++densHd;
-        else ++densN;
-
-        if (!f.model_3d_path.empty() || f.source_kind == "builtin") ++has3d;
+        if (!f.model_3d_path.empty() || (f.source_kind == "builtin" && f.footprint_id != "TestPoint_Pad_D1.5mm" && f.pin_count > 0)) ++has3d;
         if (f.pin_count > 0) ++pinCounts[f.pin_count];
         if (f.pitch_mm > 0.05)
         {
@@ -2387,13 +2447,6 @@ std::vector<FacetGroup> PartsDatabase::ComputeFootprintFacets(const FootprintFil
         FacetGroup mg{"mount_type", "贴装", {}};
         for (const auto& [m, c] : mountCounts) mg.options.push_back({m, m, c, 0.0});
         pushIf(std::move(mg));
-    }
-    {
-        FacetGroup dg{"density_tier", "密度", {}};
-        if (densN > 0) dg.options.push_back({"N", "标准 N", densN, 1.0});
-        if (densHd > 0) dg.options.push_back({"HD", "高密 HD", densHd, 2.0});
-        dg.options.push_back({"ALL", "标准+高密", densN + densHd, 3.0});
-        pushIf(std::move(dg));
     }
     {
         FacetGroup pg{"pin_count", "引脚数", {}};
@@ -2421,6 +2474,14 @@ std::vector<FacetGroup> PartsDatabase::ComputeFootprintFacets(const FootprintFil
         if (h20 > 0) hg.options.push_back({"2.0", "≤ 2.0mm", h20, 2.0});
         if (h50 > 0) hg.options.push_back({"5.0", "≤ 5.0mm", h50, 5.0});
         pushIf(std::move(hg));
+    }
+    if (!scoped.empty())
+    {
+        FacetGroup vg{"verify_status", "审核", {}};
+        vg.options.push_back({"verified", "L4 正式库", verCounts["verified"], 1.0});
+        vg.options.push_back({"unverified", "待审核", verCounts["unverified"], 2.0});
+        if (verCounts["error"]) vg.options.push_back({"error", "异常", verCounts["error"], 3.0});
+        out.push_back(std::move(vg));
     }
     if (has3d > 0)
     {

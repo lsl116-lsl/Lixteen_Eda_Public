@@ -1,3 +1,5 @@
+#include "lixteen/library/project_binding.h"
+#include "library/stock_part_binding.h"
 #include "kicad_wb/parts_db/parts_db_internal.h"
 
 #include "kicad_wb/assembly_save_path.h"
@@ -6,6 +8,21 @@
 namespace lixteen::wb
 {
 using namespace lixteen::wb::parts_db_detail;
+
+namespace
+{
+bool lockedInstance(const auto& r)
+{
+    return library::ProjectBinding::managed(r.footprint) || library::ProjectBinding::managed(r.part_id) ||
+           library::ProjectBinding::managed(r.lib_id);
+}
+
+bool awaitingSelection(const auto& r)
+{
+    return library::stock::PassiveDrawing(r.lib_id) && TrimAscii(r.footprint).empty() &&
+           TrimAscii(r.part_id).empty() && TrimAscii(r.lcsc_part).empty() && TrimAscii(r.mpn).empty();
+}
+}
 
 // ============================================================================
 // Tab 2: Engineering BOM & Schematic Parameter Batch Updater
@@ -55,7 +72,7 @@ void LIXTEEN_PARTS_DB_DIALOG::refreshSchematicConflictStates()
     {
         r.has_stale_conflict = false;
         r.conflict_reason.clear();
-        if (r.exclude_from_bom) continue;
+        if (r.exclude_from_bom || lockedInstance(r) || awaitingSelection(r)) continue;
         library::SchematicComponentSyncInput si;
         si.ref = r.ref; si.lib_id = r.lib_id; si.value = r.value; si.footprint = r.footprint;
         si.lcsc_part = r.lcsc_part; si.mpn = r.mpn; si.manufacturer = r.manufacturer;
@@ -102,7 +119,7 @@ void LIXTEEN_PARTS_DB_DIALOG::updateSchSummaryBadges()
     int total = 0, hasFp = 0, hasBom = 0, conflictCnt = 0, dnpCnt = 0, dirtyCnt = 0;
     for (const auto& r : m_schRows)
     {
-        if (r.exclude_from_bom) continue;
+        if (r.exclude_from_bom || lockedInstance(r)) continue;
         ++total;
         if (!TrimAscii(r.footprint).empty()) ++hasFp;
         if (!TrimAscii(r.lcsc_part).empty() || !TrimAscii(r.mpn).empty()) ++hasBom;
@@ -192,7 +209,7 @@ int LIXTEEN_PARTS_DB_DIALOG::TriggerAutoMatchSchematicFromDb()
 
     for (auto& r : m_schRows)
     {
-        if (r.exclude_from_bom) continue;
+        if (r.exclude_from_bom || lockedInstance(r) || awaitingSelection(r)) continue;
         if (r.has_stale_conflict)
         {
             const auto rm = db.MatchByValueAndFootprint(
@@ -250,7 +267,7 @@ int LIXTEEN_PARTS_DB_DIALOG::TriggerForceRematchByValueAndFootprint(bool aSelect
 
     for (auto& r : m_schRows)
     {
-        if (r.exclude_from_bom) continue;
+        if (r.exclude_from_bom || lockedInstance(r) || awaitingSelection(r)) continue;
         if (aSelectedOnly && !r.is_selected) continue;
 
         const auto rm = db.MatchByValueAndFootprint(
@@ -388,6 +405,7 @@ void LIXTEEN_PARTS_DB_DIALOG::matchLibraryPartForSelectedSchRow()
 
     const std::string rowUuid = m_schRows[initRowIdx].uuid;
     const auto&       r       = m_schRows[initRowIdx];
+    if (lockedInstance(r)) return;
 
     const auto rm = m_host->GetPartsDatabase().MatchByValueAndFootprint(
         r.ref.empty() ? r.lib_id : r.ref, r.value, r.footprint,
@@ -414,6 +432,7 @@ void LIXTEEN_PARTS_DB_DIALOG::matchLibraryPartForSelectedSchRow()
         if (liveRowIdx >= m_schRows.size()) return;
 
         auto& row = m_schRows[liveRowIdx];
+        if (lockedInstance(row)) return;
         if (TrimAscii(row.footprint).empty() && !chosen.footprint_id.empty())
         {
             row.footprint = m_host->ProvisionDatabaseFootprintForActiveProject(chosen.footprint_id);
@@ -485,16 +504,18 @@ void LIXTEEN_PARTS_DB_DIALOG::toggleDensityForSelectedSchRow()
         setStatusMessage(Wx("请先指定封装"), true);
         return;
     }
-    const std::string curTier = library::ExtractFootprintDensityTier(r.footprint);
-    const std::string newTier = (curTier == "HD") ? "N" : "HD";
-    const std::string toggled = library::ApplyFootprintDensitySuffix(r.footprint, newTier);
-    const std::string prov    = m_host->ProvisionDatabaseFootprintForActiveProject(toggled);
-    r.footprint               = !prov.empty() ? prov : toggled;
+    const auto target = m_host->GetPartsDatabase().FindDensityVariant(r.footprint, "N");
+    if (!target)
+    {
+        setStatusMessage(Wx("没有可确认的旧版对应关系，保留原封装"), true);
+        return;
+    }
+    r.footprint = target->kicad_fpid;
     r.dirty                   = true;
     loadSelectedSchRowIntoEditor();
     m_schListBox->RefreshRow(sel);
     updateSchSummaryBadges();
-    setStatusMessage(Wx("已切换 " + r.ref + " 封装为 " + r.footprint));
+    setStatusMessage(Wx("待应用 " + r.ref + " → " + r.footprint + "，更新 PCB 后请复查焊盘和 DRC"));
 }
 
 void LIXTEEN_PARTS_DB_DIALOG::toggleDnpForSelectedSchRow()
@@ -579,6 +600,7 @@ int LIXTEEN_PARTS_DB_DIALOG::WritebackDirtyOrSelectedSchematicToDb(bool aAllNonE
     for (std::size_t idx : targets)
     {
         auto& r = m_schRows[idx];
+        if (lockedInstance(r) || awaitingSelection(r)) continue;
         library::SchematicComponentSyncInput si;
         si.ref = r.ref; si.lib_id = r.lib_id; si.value = r.value; si.footprint = r.footprint;
         si.lcsc_part = r.lcsc_part; si.mpn = r.mpn; si.manufacturer = r.manufacturer;
@@ -596,7 +618,7 @@ int LIXTEEN_PARTS_DB_DIALOG::WritebackDirtyOrSelectedSchematicToDb(bool aAllNonE
 }
 
 bool LIXTEEN_PARTS_DB_DIALOG::ExportVerifiedSchematicBomCsv(const std::filesystem::path& aCsvPath,
-                                                            bool                         aJlcpcbFormat)
+                                                            bool                         aJlcpcbFormat, bool aEngineering)
 {
     if (!m_host) return false;
     if (m_schRows.empty()) reloadSchematicRows();
@@ -606,15 +628,27 @@ bool LIXTEEN_PARTS_DB_DIALOG::ExportVerifiedSchematicBomCsv(const std::filesyste
     {
         fab::FabComponentInput ci;
         ci.ref = r.ref; ci.value = r.value; ci.footprint = r.footprint;
+        ci.part_id = r.part_id; ci.symbol_id = r.lib_id;
         ci.lcsc_part = r.lcsc_part; ci.mpn = r.mpn; ci.manufacturer = r.manufacturer;
         ci.specs = r.specs; ci.datasheet_url = r.datasheet_url; ci.purchase_url = r.purchase_url;
         ci.dnp = r.dnp; ci.exclude_from_bom = r.exclude_from_bom;
         inputs.push_back(std::move(ci));
     }
 
+    try
+    {
+        const auto* project = m_host->ActiveWorkspaceProject();
+        library::ProjectBinding::ResolveBom(project ? project->project_dir : std::filesystem::path{},
+                                            inputs, &m_host->GetPartsDatabase());
+    }
+    catch (const std::exception& e)
+    {
+        setStatusMessage(Wx(e.what()), true);
+        return false;
+    }
     (void)fab::EnrichBomInputsFromDatabase(inputs, m_host->GetPartsDatabase(), true);
     const auto        prof     = aJlcpcbFormat ? fab::FabVendorProfile::Jlcpcb : fab::FabVendorProfile::Generic;
-    const auto        rows     = fab::BuildNormalizedBomRows(inputs, prof, true);
+    const auto        rows     = aEngineering ? fab::BuildAssemblyBomRows(inputs) : fab::BuildNormalizedBomRows(inputs, prof, true);
     if (wxString(aCsvPath.extension().wstring()).CmpNoCase(".xlsx") == 0)
         return fab::WriteBomXlsx(aCsvPath, rows, prof);
     const std::string csvBytes = fab::FormatBomCsvUtf8Bom(rows, prof);
@@ -630,30 +664,35 @@ bool LIXTEEN_PARTS_DB_DIALOG::ExportVerifiedSchematicBomCsv(const std::filesyste
 void LIXTEEN_PARTS_DB_DIALOG::promptExportPrecisionBom()
 {
     if (!m_host || !m_exportBomBtn) return;
-    auto doExport = [this](bool isJlc) {
-        wxFileDialog dlg(this, Wx(isJlc ? "保存嘉立创 BOM" : "保存通用采购 BOM"),
+    auto doExport = [this](bool isJlc, bool engineering = false) {
+        wxFileDialog dlg(this, Wx(engineering ? "保存工程装配 BOM" : isJlc ? "保存嘉立创 BOM" : "保存通用采购 BOM"),
                          wxEmptyString,
-                         Wx(isJlc ? "Lixteen_BOM_JLCPCB" : "Lixteen_BOM_Detail"),
+                         Wx(engineering ? "ViaLeap_Assembly" : isJlc ? "Lixteen_BOM_JLCPCB" : "Lixteen_BOM_Detail"),
                          Wx("CSV 文件 (*.csv)|*.csv|Excel 工作簿 (*.xlsx)|*.xlsx"),
                          wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
         if (dlg.ShowModal() != wxID_OK) return;
         const auto path = AssemblySavePath(this, dlg, dlg.GetFilterIndex() == 1 ? L".xlsx" : L".csv");
         if (path.empty()) return;
-        if (ExportVerifiedSchematicBomCsv(path, isJlc))
+        if (ExportVerifiedSchematicBomCsv(path, isJlc, engineering))
             setStatusMessage(Wx("已导出 BOM 文件 ") + wxString(path.filename().wstring()));
-        else
-            setStatusMessage(Wx("BOM 导出失败，请检查保存路径或文件占用情况。"));
+
     };
     std::vector<LixteenMenuEntry> items;
     {
         LixteenMenuEntry e;
-        e.label  = Wx("导出嘉立创 SMT BOM (自动合并 N/_HD)...");
+        e.label = Wx("导出工程装配 BOM（含 DNP）…");
+        e.action = [doExport]() { doExport(false, true); };
+        items.push_back(std::move(e));
+    }
+    {
+        LixteenMenuEntry e;
+        e.label  = Wx("导出嘉立创 SMT BOM...");
         e.action = [doExport]() { doExport(true); };
         items.push_back(std::move(e));
     }
     {
         LixteenMenuEntry e;
-        e.label  = Wx("导出通用采购 BOM (自动合并 N/_HD)...");
+        e.label  = Wx("导出通用采购 BOM...");
         e.action = [doExport]() { doExport(false); };
         items.push_back(std::move(e));
     }

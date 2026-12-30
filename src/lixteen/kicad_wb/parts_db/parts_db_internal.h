@@ -233,18 +233,30 @@ inline std::string ExtractRefPrefix(std::string_view ref)
     return out;
 }
 
+// Network labels remain available through the schematic power-symbol tool.
+inline bool IsPowerNetwork(const library::SymbolRecord& s)
+{
+    return s.reference_prefix == "#PWR" || s.category == "power_net" || s.lib_nick == "LX_SYM_PowerNet";
+}
+
+inline size_t CenterSymbolCount(const library::PartsDatabase& db)
+{
+    const auto symbols = db.QuerySymbols({});
+    return std::count_if(symbols.begin(), symbols.end(), [](const auto& s) { return !IsPowerNetwork(s); });
+}
+
 inline std::string VerifyStatusLabel(std::string_view st)
 {
     if (st == "error") return "异常";
-    if (st == "unverified") return "待核";
-    return "已校";
+    if (st == "verified") return "L4 正式";
+    return "待审核";
 }
 
 inline MacBadgeTone VerifyBadgeTone(std::string_view st)
 {
     if (st == "error") return MacBadgeTone::Danger;
-    if (st == "unverified") return MacBadgeTone::Warning;
-    return MacBadgeTone::Success;
+    if (st == "verified") return MacBadgeTone::Success;
+    return MacBadgeTone::Warning;
 }
 
 inline std::string ExtractLibNick(std::string_view id)

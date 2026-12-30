@@ -775,6 +775,8 @@ struct ACOMPONENTBODY6
     VECTOR3D             modelRotation;
     double               rotation = 0.0;
 
+    std::vector<VECTOR2I> outline;
+
     explicit ACOMPONENTBODY6( ALTIUM_BINARY_PARSER& aReader );
 };
 

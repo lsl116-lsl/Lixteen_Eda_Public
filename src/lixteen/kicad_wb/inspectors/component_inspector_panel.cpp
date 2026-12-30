@@ -1,3 +1,4 @@
+#include "kicad_wb/lixteen_project_binding.h"
 #include "kicad_wb/inspectors/inspector_panels.h"
 #include "kicad_wb/inspectors/inspector_common.h"
 #include "kicad_wb/lixteen_sequoia_confirm.h"
@@ -12,6 +13,8 @@
 #include <cctype>
 #include <map>
 #include <set>
+
+#include "kicad_wb/lixteen_candidate_dialog.h"
 
 namespace lixteen::wb
 {
@@ -325,6 +328,7 @@ private:
 
 class ComponentInspectorPanelImpl final : public LIXTEEN_COMPONENT_INSPECTOR_PANEL
 {
+    MacToolbarButton* m_version=nullptr;
 public:
     ComponentInspectorPanelImpl(wxWindow*                 aParent,
                                 LIXTEEN_WORKBENCH_HOST*   aHost,
@@ -368,6 +372,74 @@ public:
                                         wxVSCROLL | wxNO_BORDER | wxCLIP_CHILDREN);
         SetupSequoiaVerticalScroll(m_scroll);
         auto* scrollSz = new wxBoxSizer(wxVERTICAL);
+
+        {
+            auto* version=new MacToolbarButton(m_scroll,wxID_ANY,wxString::FromUTF8("工程版本"),
+                MacIconId::None,MacButtonVariant::TintedAccent);
+            m_version=version;
+            version->Hide();
+            version->SetName("ProjectVersion");
+            version->SetMinHeightDip(29);
+            version->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){
+                if (!m_state.is_object()) return;
+                const auto currentFp=m_state.value("footprint",std::string());
+                if (!m_host || !m_ownerPlayer) return;
+                nlohmann::json selection;
+                if (!m_host->QueryActiveInspectorStateJson(m_ownerPlayer,selection) ||
+                    !selection.value("is_single_component",false) ||
+                    selection.value("footprint",std::string())!=currentFp ||
+                    selection.value("uuid",std::string())!=m_state.value("uuid",std::string())) return;
+                bound::Inspect(*m_host,this,selection.value("uuid",std::string()),
+                               selection.value("ref",std::string()),currentFp,m_isPcb);
+            });
+            m_innerBtns.push_back(version);
+            scrollSz->Add(version,0,wxEXPAND|wxLEFT|wxRIGHT|wxBOTTOM,FromDIP(7));
+        }
+
+        auto* intake=new MacToolbarButton(m_scroll,wxID_ANY,wxString::FromUTF8("自定义入库…"),
+                                           MacIconId::OpenFolder,MacButtonVariant::TintedAccent);
+        intake->SetMinHeightDip(28);
+        intake->SetName("ImportSelectedCandidate");
+        intake->SetToolTip(wxString::FromUTF8("按选中 UUID 提取已保存的图纸实例，在候选区预审"));
+        intake->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){
+            if (!m_host || !m_ownerPlayer || !m_host->ActiveWorkspaceProject()) return;
+            try
+            {
+                nlohmann::json state;
+                if (!m_host->QueryActiveInspectorStateJson(m_ownerPlayer,state) ||
+                    !state.value("is_single_component",false) ||
+                    state.value("uuid",std::string())!=m_state.value("uuid",std::string()))
+                    return ShowSequoiaNotice(this,"未提取","请重新选中一个器件。");
+                library::DrawingSelection sel;
+                sel.root=m_host->ActiveWorkspaceProject()->project_dir;
+                sel.uuid=state.value("uuid",std::string());
+                sel.reference=state.value("ref",std::string());
+                sel.value=state.value("value",std::string());
+                sel.footprint=state.value("footprint",std::string());
+                sel.symbol=state.value("lib_id",std::string());
+                sel.pcb=m_isPcb;sel.sheets=m_host->ListActiveProjectSchematics();
+                CandidateDialog dlg(this,m_host->GetPartsDatabase(),library::CandidateIntake::Capture(sel));
+                dlg.sameSelection=[this,sel]{
+                    nlohmann::json live;
+                    return m_host && m_ownerPlayer && m_host->ActiveWorkspaceProject() &&
+                        m_host->ActiveWorkspaceProject()->project_dir==sel.root &&
+                        m_host->QueryActiveInspectorStateJson(m_ownerPlayer,live) &&
+                        live.value("is_single_component",false) && live.value("uuid",std::string())==sel.uuid &&
+                        live.value("ref",std::string())==sel.reference &&
+                        live.value("footprint",std::string())==sel.footprint &&
+                        live.value("value",std::string())==sel.value;
+                };
+                if (dlg.ShowModal()==wxID_OK)
+                {
+                    const auto& a=dlg.Result();
+                    m_host->RefreshAllPartsLibraryViews();
+                    m_host->DetachPartsLibraryWindow("parts",{},a.partId.empty()?a.fpId:a.partId);
+                }
+            }
+            catch(const std::exception& e){ShowSequoiaNotice(this,"无法提取已保存的实例",e.what());}
+        });
+        m_innerBtns.push_back(intake);
+        scrollSz->Add(intake,0,wxEXPAND|wxLEFT|wxRIGHT|wxBOTTOM,FromDIP(7));
 
         if (m_isPcb) buildPcbSections(scrollSz);
         else buildSchematicSections(scrollSz);
@@ -423,6 +495,15 @@ public:
         if (!aState.is_object() || !aState.value("is_single_component", false)) return;
         m_syncing  = true;
         m_state    = aState;
+        const auto fpVersion=aState.value("footprint",std::string());
+        const bool managed=library::ProjectBinding::managed(fpVersion);
+        if (managed)
+            m_version->SetLabel(wxString::FromUTF8("工程版本  ·  "+fpVersion.substr(4,10)+(m_isPcb?"":"  ·  替换…")));
+        if (m_version->Show(managed))
+        {
+            m_scroll->Layout();
+            m_scroll->FitInside();
+        }
         m_imperial = (aState.value("unit_system", std::string("mm")) == "mil");
 
         const std::string ref   = aState.value("ref", std::string());
@@ -1902,7 +1983,7 @@ private:
                 synth.body_h_mm     = liveGeom.body_h_mm;
                 synth.mount_type    = (liveGeom.tht_pad_count > 0 && liveGeom.smd_pad_count == 0) ? "THT" : "SMD";
                 m_fpCanvas->Show(true);
-                m_fpCanvas->SetPartContext(part);
+                m_fpCanvas->SetPartContext(part,&db);
                 m_fpCanvas->SetData(&synth, liveGeom);
                 return;
             }
@@ -1915,7 +1996,7 @@ private:
         {
             if (m_schFpBlock) m_schFpBlock->Show(false);
             else m_fpCanvas->Show(false);
-            m_fpCanvas->SetPartContext(part);
+            m_fpCanvas->SetPartContext(part,&db);
             m_fpCanvas->SetData(nullptr, library::FootprintPreviewGeometry{});
             return;
         }
@@ -1946,7 +2027,7 @@ private:
             synth.mount_type    = (geom.tht_pad_count > 0 && geom.smd_pad_count == 0) ? "THT" : "SMD";
             fpRec               = &synth;
         }
-        m_fpCanvas->SetPartContext(part);
+        m_fpCanvas->SetPartContext(part,&db);
         m_fpCanvas->SetData(fpRec, geom);
     }
 

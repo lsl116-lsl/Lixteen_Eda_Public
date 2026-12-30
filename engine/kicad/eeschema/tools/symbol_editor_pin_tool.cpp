@@ -43,20 +43,8 @@ static bool               g_LastPinCommonUnit      = false;
 static bool               g_LastPinVisible         = true;
 
 // The -1 is a non-valid value to trigger delayed initialization
-static int                g_LastPinLength          = -1;
 static int                g_LastPinNameSize        = -1;
 static int                g_LastPinNumSize         = -1;
-
-static int GetLastPinLength()
-{
-    if( g_LastPinLength == -1 )
-    {
-        if( SYMBOL_EDITOR_SETTINGS* cfg = GetAppSettings<SYMBOL_EDITOR_SETTINGS>( "symbol_editor" ) )
-            g_LastPinLength = schIUScale.MilsToIU( cfg->m_Defaults.pin_length );
-    }
-
-    return g_LastPinLength;
-}
 
 static int GetLastPinNameSize()
 {
@@ -234,7 +222,6 @@ bool SYMBOL_EDITOR_PIN_TOOL::EditPinProperties( SCH_PIN* aPin, bool aFocusPinNum
     g_LastPinNameSize = aPin->GetNameTextSize();
     g_LastPinNumSize = aPin->GetNumberTextSize();
     g_LastPinOrient = aPin->GetOrientation();
-    g_LastPinLength = aPin->GetLength();
     g_LastPinShape = aPin->GetShape();
     g_LastPinType = aPin->GetType();
     g_LastPinCommonBodyStyle = aPin->GetBodyStyle() == 0;
@@ -334,7 +321,8 @@ SCH_PIN* SYMBOL_EDITOR_PIN_TOOL::CreatePin( const VECTOR2I& aPosition, LIB_SYMBO
         pin->SetFlags( IS_LINKED );
 
     pin->SetPosition( aPosition );
-    pin->SetLength( GetLastPinLength() );
+    // SCH_PIN already reads the current preference, just like pin-table rows.
+    // A manual length on another pin must not override the next new pin.
     pin->SetOrientation( g_LastPinOrient );
     pin->SetType( g_LastPinType );
     pin->SetShape( g_LastPinShape );

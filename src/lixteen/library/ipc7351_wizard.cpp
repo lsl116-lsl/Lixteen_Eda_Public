@@ -1,11 +1,15 @@
 #include "lixteen/library/ipc7351_wizard.h"
+#include "header_models.h"
+#include "lixteen/agent/sch_synthesis.h"
 #include "lixteen/library/stock_envelopes.h"
+#include "lixteen/library/chip_silk.h"
 #include <lixteen/contracts/library_contract.h>
 #include "lixteen/util/fs.h"
 #include "lixteen/util/sexpr.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <fstream>
 #include <iomanip>
 #include <set>
@@ -231,18 +235,27 @@ public:
     void AddBox(double x0, double y0, double z0,
                 double x1, double y1, double z1,
                 double r, double g, double b,
-                std::string_view label = "SOLID")
+                std::string_view label = "SOLID", const HeaderCell* cell = nullptr)
     {
         if (x1 < x0) std::swap(x0, x1);
         if (y1 < y0) std::swap(y0, y1);
         if (z1 < z0) std::swap(z0, z1);
-        if ((x1 - x0) < 1e-4 || (y1 - y0) < 1e-4 || (z1 - z0) < 1e-4)
+        if (!cell && ((x1 - x0) < 1e-4 || (y1 - y0) < 1e-4 || (z1 - z0) < 1e-4))
             return;
 
         // 8 vertices
-        const double vx[8] = {x0, x1, x1, x0, x0, x1, x1, x0};
-        const double vy[8] = {y0, y0, y1, y1, y0, y0, y1, y1};
-        const double vz[8] = {z0, z0, z0, z0, z1, z1, z1, z1};
+        double vx[8] = {x0, x1, x1, x0, x0, x1, x1, x0};
+        double vy[8] = {y0, y0, y1, y1, y0, y0, y1, y1};
+        double vz[8] = {z0, z0, z0, z0, z1, z1, z1, z1};
+        if (cell)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                vx[i] = cell->points[i][0];
+                vy[i] = cell->points[i][1];
+                vz[i] = cell->points[i][2];
+            }
+        }
         int vp[8];
         for (int i = 0; i < 8; ++i)
         {
@@ -300,8 +313,20 @@ public:
 
         std::vector<int> faceIds;
         faceIds.reserve(6);
-        for (const auto& f : faces)
+        for (auto f : faces)
         {
+            if (cell)
+            {
+                const auto vertex = [&](int k) { return kEdges[f.eidx[k]][f.same[k] ? 0 : 1]; };
+                const int a = vertex(0), next = vertex(1), c = vertex(2);
+                f.ox = vx[a]; f.oy = vy[a]; f.oz = vz[a];
+                f.rx = vx[next] - vx[a]; f.ry = vy[next] - vy[a]; f.rz = vz[next] - vz[a];
+                f.nx = f.ry * (vz[c] - vz[a]) - f.rz * (vy[c] - vy[a]);
+                f.ny = f.rz * (vx[c] - vx[a]) - f.rx * (vz[c] - vz[a]);
+                f.nz = f.rx * (vy[c] - vy[a]) - f.ry * (vx[c] - vx[a]);
+                const double len = std::hypot(f.nx, f.ny, f.nz);
+                f.nx /= len; f.ny /= len; f.nz /= len;
+            }
             std::ostringstream oeList;
             for (int k = 0; k < 4; ++k)
             {
@@ -465,6 +490,20 @@ void EmitVrmlBox(std::ostringstream& os,
 }
 
 }  // namespace
+
+std::string WriteHeaderStep(std::string_view name, const std::vector<HeaderCell>& cells)
+{
+    StepAp214Builder writer(name);
+    for (const auto& cell : cells)
+    {
+        const auto& a = cell.points[0];
+        const auto& b = cell.points[6];
+        writer.AddBox(a[0], a[1], a[2], b[0], b[1], b[2],
+                      cell.metal ? 0.91 : 0.12, cell.metal ? 0.66 : 0.14, cell.metal ? 0.22 : 0.17,
+                      cell.metal ? "CONTACT" : "INSULATOR", &cell);
+    }
+    return writer.Finish();
+}
 
 std::string FormatJedecBgaRowLabel(int row_index)
 {
@@ -761,6 +800,13 @@ std::set<std::string> ParseExcludedBgaBallsSpec(std::string_view spec, int max_r
 IpcFootprintResult ComputeIpc7351Footprint(const IpcFootprintParams& raw)
 {
     IpcFootprintResult res;
+    if ((raw.archetype == IpcPackageArchetype::ConnectorTht ||
+         raw.archetype == IpcPackageArchetype::ConnectorSmd) && raw.conn_rows == 2 &&
+        (raw.pin_count < 2 || raw.pin_count > 128 || raw.pin_count % 2 != 0))
+    {
+        res.error = "完整双排连接器的信号脚总数须为 2 至 128 的偶数";
+        return res;
+    }
     res.ipc_density_code    = DensityCode(raw.density);
     res.courtyard_excess_mm = DensityCourtyardExcess(raw.density, raw.archetype);
     res.body_w_mm           = std::clamp(raw.body_w_mm, 0.30, 120.0);
@@ -1418,8 +1464,10 @@ IpcFootprintResult ComputeIpc7351Footprint(const IpcFootprintParams& raw)
         maxX = std::max(res.body_w_mm * 0.5, spanX * 0.5 + padDia * 0.5);
         maxY = std::max({maxY, res.body_h_mm * 0.5, spanY * 0.5 + padDia * 0.5});
         res.resolved_name = raw.custom_name.empty()
-                                ? ("Conn_THT_" + std::to_string(rows) + "x" + std::to_string(cols) +
-                                   "_P" + FmtCompactDim(pitch) + "mm_" + res.ipc_density_code)
+                                ? (rows == 2 ? "HDR_2x" + std::string(cols < 10 ? "0" : "") + std::to_string(cols) +
+                                   "_P" + FmtCompactDim(pitch) + "_TH_" + res.ipc_density_code :
+                                   "Conn_THT_1x" + std::to_string(cols) + "_P" + FmtCompactDim(pitch) +
+                                   "mm_" + res.ipc_density_code)
                                 : SanitizeFileStem(raw.custom_name);
         break;
     }
@@ -1491,8 +1539,10 @@ IpcFootprintResult ComputeIpc7351Footprint(const IpcFootprintParams& raw)
 
         maxY = std::max({maxY, res.body_h_mm * 0.5, spanY * 0.5 + padW * 0.5});
         res.resolved_name = raw.custom_name.empty()
-                                ? ("Conn_SMD_" + std::to_string(rows) + "x" + std::to_string(cols) +
-                                   "_P" + FmtCompactDim(pitch) + "mm_" + res.ipc_density_code)
+                                ? (rows == 2 ? "HDR_2x" + std::string(cols < 10 ? "0" : "") + std::to_string(cols) +
+                                   "_P" + FmtCompactDim(pitch) + "_SMD_" + res.ipc_density_code :
+                                   "Conn_SMD_1x" + std::to_string(cols) + "_P" + FmtCompactDim(pitch) +
+                                   "mm_" + res.ipc_density_code)
                                 : SanitizeFileStem(raw.custom_name);
         break;
     }
@@ -1703,13 +1753,38 @@ std::string FormatIpc7351KiCadMod(const IpcFootprintParams& params,
        << " (xy " << FmtNum(-bx) << " " << FmtNum(-by + cham) << ")"
        << ")\n\t\t(stroke (width 0.08) (type solid)) (fill no) (layer \"F.Fab\")\n\t)\n";
 
-    // F.SilkS fine 0.10 mm outline positioned safely outside body/pads (>= 0.15 mm clearance) + Pin-1 dot
+    // F.SilkS 0.10 mm outline. Chip margins follow the stock pad envelope.
     const double sx = RoundStep(bx + 0.15, 0.01);
     const double sy = RoundStep(by + 0.15, 0.01);
-    if (params.archetype == IpcPackageArchetype::SOP_SOIC ||
-        params.archetype == IpcPackageArchetype::TSSOP ||
-        params.archetype == IpcPackageArchetype::SOT_SOD ||
-        params.archetype == IpcPackageArchetype::Chip2Pin)
+    if (params.archetype == IpcPackageArchetype::Chip2Pin)
+    {
+        std::string prefix = fpName.substr(0, 6);
+        std::transform(prefix.begin(), prefix.end(), prefix.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        const bool diode = prefix.starts_with("D_") || prefix.starts_with("LED_") || prefix.starts_with("SOD");
+        const bool small = std::abs(result.body_w_mm - 0.60) < 1e-6 &&
+                           std::abs(result.body_h_mm - 0.30) < 1e-6;
+        const double offset = diode && !small ? 0.20 : stock::ChipSilkFrame::offset;
+        stock::ChipSilkFrame frame;
+        if (prefix == "L_PWR_")
+            frame.IncludeBody(result.body_w_mm, result.body_h_mm);
+        for (const auto& p : result.pads)
+            frame.IncludePad(p.x_mm, p.y_mm, p.w_mm, p.h_mm,
+                             p.shape == "roundrect" ? p.roundrect_rratio : 0.0, p.solder_mask_margin_mm, offset);
+        const double x = CeilStep(frame.x, 0.001);
+        const double y = CeilStep(frame.y, 0.001);
+        if (!result.pads.empty() && (prefix.starts_with("C_") || prefix.starts_with("CAP_")))
+            stock::EmitCapacitorSilk(ss, x, y, frame.radius);
+        else
+        {
+            ss << "\t(fp_rect (start " << FmtNum(-x) << " " << FmtNum(-y)
+               << ") (end " << FmtNum(x) << " " << FmtNum(y)
+               << ") (stroke (width 0.10) (type solid)) (fill no) (layer \"F.SilkS\"))\n";
+        }
+    }
+    else if (params.archetype == IpcPackageArchetype::SOP_SOIC ||
+             params.archetype == IpcPackageArchetype::TSSOP ||
+             params.archetype == IpcPackageArchetype::SOT_SOD)
     {
         // Horizontal top/bottom fine silkscreen bars clear of left/right pads
         const double barX = std::max(0.20, bx - 0.18);
@@ -1827,14 +1902,105 @@ std::string FormatIpc7351KiCadMod(const IpcFootprintParams& params,
 }
 
 // Keep catalog-specific geometry out of the user-configurable IPC wizard.
+stock::ModelPair stock::PackagePreview(std::string_view stem, double width, double depth, double height,
+                                       const std::vector<agent::SynthFootprintPadInfo>& pads)
+{
+    if (stem.empty() || pads.empty() || width <= 0 || depth <= 0 || height <= 0) return {};
+    StepAp214Builder step(stem);
+    std::ostringstream wrl;
+    wrl << "#VRML V2.0 utf8\n# Lixteen EDA Stock assembly envelope: " << stem << "\n";
+    auto box = [&](double x, double y, double z, double w, double d, double h,
+                   double r, double g, double b, const std::string& label) {
+        EmitVrmlBox(wrl, x, y, z + h * 0.5, w, d, h, r, g, b);
+        step.AddBox(x - w * 0.5, -y - d * 0.5, z, x + w * 0.5, -y + d * 0.5, z + h, r, g, b, label);
+    };
+    // This is a clearance envelope. The lands indicate contact positions, not
+    // manufacturer lead tolerances. Never synthesize a different IPC package here.
+    if (stem == "USB_C_6P_HRO_31_M_17")
+    {
+        box(0, 0, 0, width, depth, height, 0.78, 0.80, 0.84, "SHELL");
+        box(0, depth * 0.48, 0.38, width * 0.86, 0.35, 2.40, 0.08, 0.09, 0.11, "PORT");
+        for (const auto& pad : pads)
+        {
+            // Inscribed contact envelope, not a manufacturing tab specification.
+            if (pad.number == "SH" && pad.pad_type == "thru_hole")
+                box(pad.x_mm, pad.y_mm, -1.60, 0.40, 1.00, 1.60, 0.78, 0.80, 0.84, "SHIELD_TAB");
+            else if (pad.pad_type == "smd")
+                box(pad.x_mm, pad.y_mm, 0, pad.width_mm * 0.85, pad.height_mm * 0.75,
+                    0.36, 0.84, 0.86, 0.88, "LAND_" + pad.number);
+            else return {};
+        }
+        return {wrl.str(), step.Finish()};
+    }
+    if (stem == "LED_0603" || stem == "CP_Tant_CaseA_3216" || stem == "CP_Elec_6.3x5.4")
+    {
+        const bool can = stem.starts_with("CP_Elec");
+        const bool led = stem.starts_with("LED_");
+        if (can)
+        {
+            // Retain the detailed cylindrical VRML. STEP is a clearance
+            // envelope of the base, can and lead tips, including the stripe.
+            box(0, 0, 0.10, width, depth, 0.40, 0.14, 0.15, 0.17, "BASE");
+            box(0, 0, 0.50, 6.30, 6.30, height - 0.56, 0.76, 0.77, 0.79, "CAN_ENVELOPE");
+            box(2.05, 0, height - 0.06, 0.94, 3.7, 0.06, 0.18, 0.18, 0.19, "NEGATIVE");
+        }
+        else if (led)
+        {
+            box(0, 0, 0.08, width, depth, height * 0.45, 0.84, 0.83, 0.75, "BASE");
+            box(0, 0, 0.08 + height * 0.45, width * 0.68, depth * 0.76,
+                height * 0.55 - 0.08, 0.94, 0.86, 0.38, "LENS");
+        }
+        else
+        {
+            box(0, 0, 0.12, width, depth, height - 0.16, 0.83, 0.55, 0.13, "BODY");
+            box(-0.34 * width, 0, height - 0.04, width * 0.13, depth * 0.94, 0.04,
+                0.20, 0.16, 0.13, "POSITIVE");
+        }
+        for (const auto& pad : pads)
+            box(pad.x_mm, pad.y_mm, 0, pad.width_mm * (can ? 0.85 : 0.70),
+                pad.height_mm * (can ? 0.65 : 0.70), 0.16, 0.82, 0.83, 0.85, "LAND_" + pad.number);
+        return {wrl.str(), step.Finish()};
+    }
+    const double foot = std::min(0.12, height * 0.2);
+    const double top = height - foot;
+    const bool crystal = stem.starts_with("XTAL_");
+    const bool key = stem.starts_with("SW_TACT_");
+    const bool module = stem.starts_with("MOD_");
+    if (crystal || module || key)
+    {
+        box(0, 0, foot, width, depth, top * 0.45, 0.12, module ? 0.32 : 0.15, 0.18, "BASE");
+        const double cap = key ? 0.58 : 0.92;
+        box(0, 0, foot + top * 0.45, width * cap, depth * cap, top * 0.55,
+            key ? 0.23 : 0.75, key ? 0.25 : 0.77, key ? 0.28 : 0.81, key ? "BUTTON" : "COVER");
+    }
+    else
+    {
+        const double ink = std::min(top * 0.05, 0.02);
+        box(0, 0, foot, width, depth, top - ink, 0.14, 0.15, 0.18, "BODY");
+        const auto& one = pads.front();
+        const double side = std::min(width, depth) * 0.1;
+        const double x = std::clamp(one.x_mm, -width * 0.36, width * 0.36);
+        const double y = std::clamp(one.y_mm, -depth * 0.36, depth * 0.36);
+        box(x, y, height - ink, side, side, ink, 0.78, 0.79, 0.8, "PIN1_MARK");
+    }
+    for (const auto& pad : pads)
+    {
+        if (pad.number.empty() || pad.pad_type != "smd" || pad.width_mm <= 0 || pad.height_mm <= 0)
+            return {};
+        box(pad.x_mm, pad.y_mm, 0, pad.width_mm, pad.height_mm, foot, 0.77, 0.79, 0.82,
+            "LAND_" + pad.number);
+    }
+    return {wrl.str(), step.Finish()};
+}
+
 std::string stock::ConnectorStep(std::string_view stem, bool usb, int pins, double pitch)
 {
     StepAp214Builder b(stem);
     if (usb)
     {
-        b.AddBox(-4.47, -3.65, 0, 4.47, 3.65, usbShell, 0.78, 0.80, 0.84, "SHELL");
+        b.AddBox(-4.47, -3.40, 0, 4.47, 3.40, usbShell, 0.78, 0.80, 0.84, "SHELL");
         for (double x : {-4.32, 4.32})
-            for (double y : {2.05, -1.65})
+            for (double y : {1.90, -1.90})
                 b.AddBox(x - 0.25, y - 0.50, -1.60, x + 0.25, y + 0.50, 0,
                          0.78, 0.80, 0.84, "SHIELD_TAB");
     }
@@ -1857,9 +2023,10 @@ std::string SynthesizeIpc7351StepAp214(const IpcFootprintParams& params,
 {
     StepAp214Builder b(result.resolved_name.empty() ? "Lixteen_IPC7351" : result.resolved_name);
 
-    const double bw = std::max(0.40, result.body_w_mm);
-    const double bh = std::max(0.40, result.body_h_mm);
-    const double bz = std::max(0.25, result.body_z_mm);
+    const bool chip = params.archetype == IpcPackageArchetype::Chip2Pin;
+    const double bw = std::max(chip ? 0.30 : 0.40, result.body_w_mm);
+    const double bh = std::max(chip ? 0.30 : 0.40, result.body_h_mm);
+    const double bz = std::max(chip ? 0.20 : 0.25, result.body_z_mm);
 
     if (params.archetype == IpcPackageArchetype::BGA)
     {
@@ -1883,7 +2050,7 @@ std::string SynthesizeIpc7351StepAp214(const IpcFootprintParams& params,
     }
     else if (params.archetype == IpcPackageArchetype::Chip2Pin)
     {
-        const double termW = std::clamp(bw * 0.22, 0.15, 0.80);
+        const double termW = std::clamp(bw * 0.22, std::min(0.15, bw * 0.25), 0.80);
         // Ceramic body
         b.AddBox(-(bw * 0.5 - termW), -bh * 0.5, 0.02, bw * 0.5 - termW, bh * 0.5, bz, 0.62, 0.44, 0.24, "CERAMIC_BODY");
         // Left & right metallic end-caps
@@ -1986,14 +2153,20 @@ std::string SynthesizeIpc7351Vrml2(const IpcFootprintParams& params,
     os << "#VRML V2.0 utf8\n"
        << "# Lixteen EDA IPC-7351 Parametric 3D Model: " << result.resolved_name << "\n";
 
-    const double bw = std::max(0.40, result.body_w_mm);
-    const double bh = std::max(0.40, result.body_h_mm);
-    const double bz = std::max(0.25, result.body_z_mm);
+    const bool chip = params.archetype == IpcPackageArchetype::Chip2Pin;
+    const double bw = std::max(chip ? 0.30 : 0.40, result.body_w_mm);
+    const double bh = std::max(chip ? 0.30 : 0.40, result.body_h_mm);
+    const double bz = std::max(chip ? 0.20 : 0.25, result.body_z_mm);
 
     if (params.archetype == IpcPackageArchetype::Chip2Pin)
     {
-        const double termW = std::clamp(bw * 0.22, 0.15, 0.80);
-        EmitVrmlBox(os, 0.0, 0.0, bz * 0.5, bw - 2.0 * termW, bh, bz, 0.62, 0.44, 0.24, 0.25);
+        const double termW = std::clamp(bw * 0.22, std::min(0.15, bw * 0.25), 0.80);
+        const bool resistor = result.resolved_name.starts_with("R_");
+        const bool coil = result.resolved_name.starts_with("L_") && !result.resolved_name.starts_with("L_PWR_");
+        const double lift = result.resolved_name.starts_with("L_PWR_") ? 0.0 : 0.02;
+        EmitVrmlBox(os, 0.0, 0.0, (bz + lift) * 0.5, bw - 2.0 * termW, bh, bz - lift,
+                    resistor ? 0.14 : coil ? 0.25 : 0.62, resistor ? 0.15 : coil ? 0.28 : 0.44,
+                    resistor ? 0.18 : coil ? 0.30 : 0.24, 0.25);
         EmitVrmlBox(os, -(bw - termW) * 0.5, 0.0, bz * 0.5, termW, bh, bz, 0.82, 0.84, 0.86, 0.70);
         EmitVrmlBox(os,  (bw - termW) * 0.5, 0.0, bz * 0.5, termW, bh, bz, 0.82, 0.84, 0.86, 0.70);
     }

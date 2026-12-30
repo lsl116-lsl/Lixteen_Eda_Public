@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lixteen/library/library_certification.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -109,7 +110,7 @@ struct SymbolRecord
     std::filesystem::path disk_sym_lib_path;
     int                   revision         = 1;
     std::int64_t          updated_at_epoch = 0;
-    std::string           verify_status    = "verified";  ///< verified | unverified | error
+    std::string           verify_status    = "unverified";  ///< verified | unverified | error
     std::string           verified_note;
 };
 
@@ -151,7 +152,7 @@ struct FootprintRecord
     std::string geom_fingerprint;         ///< Deterministic geometric hash for dedup
     std::string aliases_json;             ///< JSON array of legacy KiCad/AD/EasyEDA names
     // Schema v5 verification state
-    std::string verify_status = "verified";  ///< verified | unverified | error
+    std::string verify_status = "unverified";  ///< verified | unverified | error
     std::string verified_note;
 };
 
@@ -198,7 +199,7 @@ struct PartRecord
     std::string spec_tag;                 ///< Dielectric (C0G/X7R/X5R), topology (Buck/LDO), platform (ARM/RISC-V), subtype (NMOS/TVS)
     // Schema v5 height, power-IC Vin/Vout/Ripple, custom facets & verification state
     double      height_mm        = 0.0;         ///< Component height along +Z (mm), synced with footprint body_z_mm
-    std::string verify_status    = "verified";  ///< verified | unverified | error
+    std::string verify_status    = "unverified";  ///< verified | unverified | error
     std::string verified_note;
     std::string vin_range;                      ///< Power IC input voltage range (e.g. "4.5~17V")
     std::string vout_range;                     ///< Power IC output voltage (e.g. "3.3V" or "0.76~7V")
@@ -206,6 +207,13 @@ struct PartRecord
     std::string subcategory;                    ///< Optional subcategory code (e.g. "memory/ddr", "power_ic/buck")
     std::string extra_specs_json;               ///< Arbitrary JSON key-value specs for custom categories
 };
+
+/// The catalog retains the electrical value for filtering. A selected orderable
+/// device writes its full manufacturer part number to the design's Value.
+inline const std::string& PlacementValue(const PartRecord& part)
+{
+    return part.mpn.empty() ? part.value : part.mpn;
+}
 
 struct SchematicComponentSyncInput
 {
@@ -299,7 +307,7 @@ struct FootprintFilterQuery
     int                          max_pin_count   = 0;
     double                       pitch_mm        = 0.0;  ///< 0 = any
     std::string                  source_kind;      ///< "" | builtin | project | user | lcsc | ai
-    std::string                  density_tier;     ///< "" = standard N only (default), "ALL" = N+HD+HS, "N", "HD", "HS"
+    std::string                  density_tier;     ///< Legacy HD entries are excluded even for ALL.
     bool                         has_3d_only     = false;
     bool                         global_only     = false;  ///< When true, excludes temporary per-project caches (source_kind == "project")
     double                       max_height_mm   = 0.0;    ///< 0 = any; >0 = body_z_mm <= max_height_mm
@@ -392,8 +400,32 @@ std::string FootprintComponentKindLabelZh(std::string_view component_kind);
 /// Returns true when `fp` is allowed under the strict component-type footprint filter `spec`.
 bool FootprintMatchesComponentFilter(const FootprintRecord& fp, const FootprintComponentFilterSpec& spec);
 
+// Per-orderable-part choices. Never change a shared footprint to replace one model.
+struct DeviceResources
+{
+    std::string originalFootprint, modelHash, modelName, problem;
+    std::filesystem::path model;
+    double x=0, y=0, z=0, top=0;
+    int clockwise=0;
+    double originalHeight=0;
+    bool active() const { return !originalFootprint.empty(); }
+};
+
+struct ResourceChange
+{
+    enum class Kind { Footprint, Model, OriginalModel, Position };
+    Kind kind = Kind::Footprint;
+    std::string footprint; // Empty restores the original.
+    std::filesystem::path source;
+    double x=0, y=0, z=0;
+    int clockwise=0;
+};
+
 class PartsDatabase
 {
+    friend class DeviceCatalog;
+    friend class CandidateIntake;
+    friend class ProjectBinding;
 public:
     PartsDatabase() = default;
     ~PartsDatabase();
@@ -405,6 +437,14 @@ public:
     void Close();
 
     bool IsOpen() const noexcept { return m_open; }
+    // Existing non-candidate resources keep their legacy path. An intake
+    // binding must itself be formal even if its footprint has another user.
+    bool CanUseCandidate(const std::string& part,const std::string& symbol={},
+                         const std::string& footprint={}) const;
+    LibraryReview AcceptLcscMatch(const std::string& id, const LibraryReview& expected,
+                                  const class LcscVerification& receipt);
+    LibraryReview CheckLibraryPart(const std::string& id, const LibraryEvidence* submission = nullptr);
+    bool WithdrawLibraryPart(const std::string& id, const std::string& reason);
     bool IsSqliteBacked() const noexcept { return m_sqliteBacked; }
     const std::filesystem::path& DatabasePath() const noexcept { return m_dbPath; }
 
@@ -435,6 +475,10 @@ public:
     const PartRecord*      FindPartByLcscOrMpn(std::string_view lcsc, std::string_view mpn = {}) const;
 
     /// Thread-safe value-returning lookup variants for background worker threads.
+    // Selection and mutations must not use the alias/fuzzy lookup used for discovery.
+    std::optional<FootprintRecord> FindExactFootprint(std::string_view id_or_fpid) const;
+    std::optional<FootprintRecord> FindDensityVariant(std::string_view id_or_fpid,
+                                                       std::string_view tier) const;
     std::optional<FootprintRecord> FindFootprintCopy(std::string_view id_or_fpid_or_code) const;
     std::optional<FootprintRecord> FindFootprintByGeometryFingerprintCopy(std::string_view fingerprint) const;
     std::optional<PartRecord>      FindPartCopy(std::string_view part_id) const;
@@ -466,6 +510,16 @@ public:
     bool DeleteGlobalFootprint(std::string_view             footprint_id,
                                std::string*                 out_err  = nullptr,
                                const std::filesystem::path& lib_root = {});
+    DeviceResources ResourcesFor(const PartRecord& part) const;
+    bool SetDeviceResource(const PartRecord& expected,const ResourceChange& change,std::string& error);
+    // Copy definitions, including all units and user graphics. Never run the synthesizer here.
+    bool SavePersonalCopy(const PartRecord& expected,bool symbol,const std::string& name,
+                          std::string& created,std::string& error);
+    std::string OriginalSymbol(const std::string& id) const;
+    std::string CheckSymbolLink(const std::string& sid,const std::string& fid) const;
+    bool SetPreferredSymbol(const std::string& id,const std::string& expected,
+                            const std::string& selected,std::string& error);
+    bool CreateLinkedPart(PartRecord rec,std::string& error);
     bool UpsertCustomPart(const PartRecord& rec, std::string* out_err = nullptr);
     bool DeleteCustomPart(std::string_view part_id, std::string* out_err = nullptr);
     bool SetPartCategory(std::string_view part_id,
@@ -615,6 +669,14 @@ public:
     }
 
 private:
+    bool initLibraryReviewLocked();
+    bool revokeReviewLocked(char kind,const std::string& key,const std::string& why) const;
+    LibraryReview reviewLocked(const PartRecord&,bool audit,const LibraryEvidence*) const;
+    LibraryReview reviewLocked(const PartRecord&,bool audit,const LibraryEvidence*, bool allowRevoke) const;
+    void recheckReviewsLocked() const;
+    void reviewBindingsLocked(char kind, const std::string& id) const;
+    std::set<std::string> formalIdsLocked(char kind) const;
+    std::set<std::string> formalIdsLocked(char kind, bool allowRevoke) const;
     bool openSqliteAndSync(const std::filesystem::path& db_path, std::string* out_err);
     void seedBuiltinsIntoMemoryAndDb();
     bool persistSymbolRow(const SymbolRecord& rec, std::string* out_err);
@@ -655,6 +717,10 @@ private:
     SchematicSyncEvaluation evaluateSchematicSyncStatusLocked(const SchematicComponentSyncInput& input) const;
     SkuReconcileResult      reconcileComponentSkuOnParamChangeLocked(const SkuReconcileInput& aInput) const;
     bool upsertCustomFootprintLocked(const FootprintRecord& rec, std::string* out_err);
+    DeviceResources resourcesLocked(const PartRecord& p,bool resolve=true) const;
+    void resolveResourcesLocked(const PartRecord& p,DeviceResources& r) const;
+    void loadSymbolPreferencesLocked();
+    std::string originalSymbolLocked(const PartRecord& p) const;
     bool upsertCustomPartLocked(const PartRecord& rec, std::string* out_err);
 
     void seedCategoriesIntoMemoryAndDb();
@@ -720,7 +786,7 @@ bool SaveActiveLibraryRootConfig(const std::filesystem::path& user_settings_dir,
                                  std::string*                 out_err = nullptr);
 
 /// Generates Lixteen native standardized libraries (LX_SYM_* / LX_FP_* / LX_3D_* with fine 0.10mm silkscreen,
-/// standard + _HD high-density dual footprint variants, functional-topology & multi-unit MCU symbols) and
+/// standard footprints, functional-topology & multi-unit MCU symbols) and
 /// builds template/{sym-lib-table,fp-lib-table,design-block-lib-table}.
 /// When `overwrite_existing == false` (default), existing user-modified `.kicad_sym`, `.kicad_mod`,
 /// and `.step` files are preserved untouched across restarts and software upgrades!

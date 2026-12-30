@@ -1397,7 +1397,8 @@ void SCH_EDIT_FRAME::lixteenHandleSchInspectorToolbarMail( std::string& payload,
                                 tb2.SetCompany( wxString::FromUTF8( res.effective.company ) );
                                 tb2.SetRevision( wxString::FromUTF8( res.effective.revision ) );
                                 tb2.SetComment( 0, wxString::FromUTF8( res.effective.author ) );
-                                tb2.SetComment( 1, wxString::FromUTF8( res.effective.projectName ) );
+                                // An empty override must continue following the project after Save As.
+                                tb2.SetComment( 1, wxString::FromUTF8( raw.projectName ) );
                                 tb2.SetComment( 2, wxString::FromUTF8( res.effective.reviewer ) );
                                 tb2.SetComment( 3, wxString::FromUTF8( res.effective.notes ) );
                                 if( res.effective.dateMode != lixteen::sch::TitleBlockDateMode::Fixed )

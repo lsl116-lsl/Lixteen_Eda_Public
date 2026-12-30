@@ -59,7 +59,7 @@ struct DatasheetAiExtractedSpec
 struct DatasheetAiBuildOptions
 {
     IpcDensityLevel     primary_density                  = IpcDensityLevel::Nominal;
-    bool                generate_hd_companion            = true;
+    bool                generate_hd_companion            = false; // legacy field, ignored
     bool                auto_partition_units             = true;
     PinArrangementStyle pin_arrangement                  = PinArrangementStyle::PowerTopGndBottom;
     bool                reuse_existing_footprint_if_match = true;
@@ -114,7 +114,7 @@ struct DatasheetAiCommitOptions
 {
     bool        reuse_existing_footprint     = true;
     bool        overwrite_existing_footprint = false;
-    bool        write_hd_companion           = true;
+    bool        write_hd_companion           = false; // legacy field, ignored
     bool        write_3d_models              = true;
     bool        copy_local_datasheet_pdf     = true;
     std::string override_symbol_name;

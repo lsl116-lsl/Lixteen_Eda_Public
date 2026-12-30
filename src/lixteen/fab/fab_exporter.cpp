@@ -283,6 +283,18 @@ int CompareNaturalDesignator(std::string_view a, std::string_view b) noexcept
     return (ia == a.size()) ? -1 : 1;
 }
 
+std::vector<FabBomGroupRow> BuildAssemblyBomRows(std::vector<FabComponentInput> comps)
+{
+    for (auto& c : comps)
+    {
+        c.lcsc_part.clear();
+        c.purchase_url.clear();
+        c.unit_price_cny = 0;
+        c.lcsc_stock = -1;
+    }
+    return BuildNormalizedBomRows(comps, FabVendorProfile::Generic, false);
+}
+
 std::vector<FabBomGroupRow> BuildNormalizedBomRows(
     const std::vector<FabComponentInput>& comps,
     FabVendorProfile profile,
@@ -291,7 +303,7 @@ std::vector<FabBomGroupRow> BuildNormalizedBomRows(
     // Merge key: (normalized Value, density-stripped Base Package, electrical rating e.g. 16V/X7R/Isat, LCSC, MPN).
     // Guarantees HD & non-HD footprints of the exact same physical component merge into ONE BOM row,
     // while different voltage ratings or part numbers stay cleanly separated.
-    using GroupKey = std::tuple<std::string, std::string, std::string, std::string, std::string>;
+    using GroupKey = std::tuple<std::string, std::string, std::string, std::string, std::string, std::string, bool>;
     std::map<GroupKey, FabBomGroupRow> groups;
     std::map<GroupKey, std::string>    seenDensityTier;
 
@@ -311,17 +323,21 @@ std::vector<FabBomGroupRow> BuildNormalizedBomRows(
         const std::string lcsc      = TrimAscii(c.lcsc_part);
         const std::string mpn       = TrimAscii(c.mpn);
         const std::string tier      = lixteen::library::ExtractFootprintDensityTier(c.footprint);
+        // Exact maker / full MPN / assembly and population are the engineering identity.
+        // Purchasing additionally separates selected SKUs. Legacy unbound passives retain ratings.
+        const bool locked = !c.binding_id.empty();
         const GroupKey key{
-            valKey.empty() ? ToLowerAscii(val) : valKey,
-            fpKey.empty() ? ToLowerAscii(fp) : fpKey,
-            ratingKey,
-            ToLowerAscii(lcsc),
-            ToLowerAscii(mpn)
+            locked ? std::string{} : (valKey.empty() ? ToLowerAscii(val) : valKey),
+            locked ? c.assembly_revision : (fpKey.empty() ? ToLowerAscii(fp) : fpKey),
+            locked ? std::string{} : ratingKey,
+            lcsc, mpn, TrimAscii(c.manufacturer), c.dnp
         };
         auto& row = groups[key];
         if (row.value.empty() && row.footprint_display.empty())
         {
-            row.value             = val;
+            row.assembly_revision = c.assembly_revision;
+            row.dnp               = c.dnp;
+            row.value             = locked ? mpn : val;
             row.footprint_display = fp;
             row.lcsc_part         = lcsc;
             row.mpn               = mpn;
@@ -378,6 +394,9 @@ using Table = std::vector<std::vector<std::string>>;
 Table BomTable(const std::vector<FabBomGroupRow>& rows, FabVendorProfile profile)
 {
     const bool jlc = profile == FabVendorProfile::Jlcpcb;
+    const bool versions = !jlc && std::any_of(rows.begin(), rows.end(), [](const auto& r) {
+        return !r.assembly_revision.empty() || r.dnp;
+    });
     const bool prices = !jlc && std::any_of(rows.begin(), rows.end(), [](const auto& r) {
         return r.unit_price_cny > 0 || r.lcsc_stock >= 0 ||
                !r.datasheet_url.empty() || !r.purchase_url.empty();
@@ -388,6 +407,7 @@ Table BomTable(const std::vector<FabBomGroupRow>& rows, FabVendorProfile profile
         table.push_back({"Comment", "Designator", "Footprint", "LCSC Part #", "Quantity"});
     else
         table.push_back({"Reference", "Quantity", "Value", "Footprint", "MPN", "LCSC", "Manufacturer", "Specs"});
+    if (versions) table.front().insert(table.front().end(), {"AssemblyRevision", "Population"});
     if (prices)
         table.front().insert(table.front().end(), {"UnitPrice(CNY)", "Stock", "Datasheet", "PurchaseLink"});
 
@@ -405,6 +425,7 @@ Table BomTable(const std::vector<FabBomGroupRow>& rows, FabVendorProfile profile
         else
             table.push_back({refs, qty, row.value, row.footprint_display, row.mpn, row.lcsc_part,
                              row.manufacturer, row.specs});
+        if (versions) table.back().insert(table.back().end(), {row.assembly_revision, row.dnp ? "DNP" : "Fit"});
         if (prices)
             table.back().insert(table.back().end(), {
                 row.unit_price_cny > 0 ? FormatFixed(row.unit_price_cny, 4) : "",
@@ -596,7 +617,7 @@ int EnrichBomInputsFromDatabase(
     int enriched = 0;
     for (auto& c : comps)
     {
-        if (ShouldExcludeComponentFromBom(c, true))
+        if (!c.binding_id.empty() || ShouldExcludeComponentFromBom(c, true))
         {
             continue;
         }

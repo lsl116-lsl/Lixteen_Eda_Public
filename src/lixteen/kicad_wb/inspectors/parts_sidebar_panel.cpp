@@ -580,7 +580,7 @@ private:
         m_selectedMaxUnits        = m_symPreview ? m_symPreview->SetPartSymbol(&p, 1, symPath) : 1;
         if (m_fpPreview)
         {
-            m_fpPreview->SetPartContext(&p);
+            m_fpPreview->SetPartContext(&p,&db);
             m_fpPreview->SetData(fp, geom);
         }
         if (m_specPanel) m_specPanel->SetPart(&p, fp);

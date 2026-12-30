@@ -1,5 +1,6 @@
 #include "kicad_wb/lixteen_lcsc_import_dialog.h"
 #include "kicad_wb/lixteen_safe_open.h"
+#include "kicad_wb/lixteen_connector_review.h"
 #include "kicad_wb/lixteen_workbench_host.h"
 #include "kicad_wb/lixteen_wx_util.h"
 #include "lixteen/library/library_quality_auditor.h"
@@ -324,7 +325,7 @@ LIXTEEN_LCSC_IMPORT_DIALOG::LIXTEEN_LCSC_IMPORT_DIALOG(wxWindow*               a
 
         m_subtitleLbl = new wxStaticText(
             this, wxID_ANY,
-            Wx("阻容小封装自动复用 Lixteen 标准库，IC / 连接器 / 模块等 1:1 直转立创官方原理图符号、PCB 封装与彩色 3D 模型"));
+            Wx("自动核对符号、封装和 3D 模型。双排连接器按元件面检查脚位，非标准编号需单独确认。"));
         LixteenSetWindowFontRole(m_subtitleLbl, LIXTEEN_FONT_ROLE::BODY_SECONDARY);
         root->Add(m_subtitleLbl, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, FromDIP(10));
     }
@@ -482,14 +483,14 @@ LIXTEEN_LCSC_IMPORT_DIALOG::LIXTEEN_LCSC_IMPORT_DIALOG(wxWindow*               a
         fmSz->Add(grid, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
 
         auto* optRow = new wxBoxSizer(wxHORIZONTAL);
-        m_reuseToggleBtn = new MacToolbarButton(m_formCard, wxID_ANY, Wx("☑ 阻容复用标准库 · IC 1:1 用立创原版"),
+        m_reuseToggleBtn = new MacToolbarButton(m_formCard, wxID_ANY, Wx("☑ 复用标准阻容和相同封装"),
                                                 MacIconId::SyncEco, MacButtonVariant::Capsule);
         m_reuseToggleBtn->SetMinHeightDip(28);
         m_reuseToggleBtn->SetActive(m_reuseExistingFp);
         m_reuseToggleBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             m_reuseExistingFp = !m_reuseExistingFp;
             m_reuseToggleBtn->SetActive(m_reuseExistingFp);
-            m_reuseToggleBtn->SetLabel(Wx(m_reuseExistingFp ? "☑ 阻容复用标准库 · IC 1:1 用立创原版" : "☐ 全部 1:1 使用立创官方原版封装"));
+            m_reuseToggleBtn->SetLabel(Wx(m_reuseExistingFp ? "☑ 复用标准阻容和相同封装" : "☐ 不复用封装"));
         });
         optRow->Add(m_reuseToggleBtn, 1, wxRIGHT, FromDIP(6));
 
@@ -618,6 +619,7 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::setStatus(const wxString& aMsg, bool aWarn, boo
     const MacThemePalette pal = GetMacPalette(m_themeMode);
     m_statusLbl->SetForegroundColour(aWarn ? pal.statusAmber : (aSuccess ? pal.statusGreen : pal.textSecondary));
     m_statusLbl->SetLabel(aMsg);
+    m_statusLbl->SetToolTip(aMsg);
 }
 
 void LIXTEEN_LCSC_IMPORT_DIALOG::onFetchOrSearch()
@@ -794,19 +796,28 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onFetchCompleted(const library::LcscFetchedComp
     if (m_3dBadge)
     {
         m_3dBadge->SetBadge(
-            Wx(aFetched.has_real_3d_model ? "✓ 已拉取立创 3D (.wrl)" : "无现成 3D（将保留标准封装）"),
+            Wx(aFetched.model_3d_step_text.find("VL_DRAWING_") != std::string::npos ? "按图重建 · STEP" :
+               !aFetched.model_3d_step_text.empty() ? "3D · STEP" :
+               aFetched.has_real_3d_model ? "3D · WRL" : "缺少 3D"),
             aFetched.has_real_3d_model ? MacBadgeTone::Success : MacBadgeTone::Warning, true);
     }
     if (m_dfmBadge)
     {
         const int fixed = aFetched.dfm_audit.fixed_count;
         m_dfmBadge->SetBadge(
-            Wx(fixed > 0 ? ("0.10mm 细丝印 · 自动修复 " + std::to_string(fixed) + " 项") : "0.10mm 细丝印 · DFM 通过"),
+            Wx(fixed > 0 ? ("丝印已修正 " + std::to_string(fixed) + " 项") : "丝印 0.10 mm"),
             MacBadgeTone::Success, false);
     }
+    const auto header = library::InspectHeader(aFetched);
     if (m_reuseBadge)
     {
-        if (aFetched.footprint_exists_in_db && !aFetched.used_original_lcsc_footprint)
+        if (header.dual)
+        {
+            const bool review = header.needs_mapping || !header.error.empty();
+            m_reuseBadge->SetBadge(Wx(review ? "双排 · 引脚待核对" : !header.electrical_note.empty() ? "8 脚将修正为无源" : "双排 · 无源引脚与焊盘一致"),
+                                   review ? MacBadgeTone::Warning : MacBadgeTone::Success, true);
+        }
+        else if (aFetched.footprint_exists_in_db && !aFetched.used_original_lcsc_footprint)
         {
             m_reuseBadge->SetBadge(
                 Wx("✓ 复用标准小封装: " + aFetched.existing_fp_id),
@@ -815,7 +826,7 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onFetchCompleted(const library::LcscFetchedComp
         else if (aFetched.used_original_lcsc_footprint)
         {
             m_reuseBadge->SetBadge(
-                Wx("✓ 1:1 直转立创官方封装: " + aFetched.standardized_fp.fp_name),
+                Wx("立创封装 · 入库时检查复用"),
                 MacBadgeTone::Accent, true);
         }
         else
@@ -841,7 +852,10 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onFetchCompleted(const library::LcscFetchedComp
     if (m_rawFpLbl)
     {
         std::string symNote;
-        if (aFetched.reuse_builtin_symbol)
+        if (header.dual)
+            symNote = "  |  元件面旋转 " + std::to_string(header.clockwise_degrees) +
+                      "° 核对 · " + std::to_string(aFetched.symbol_pin_count) + " 脚";
+        else if (aFetched.reuse_builtin_symbol)
         {
             symNote = "  |  复用标准符号：" + aFetched.reused_symbol_lib_id;
         }
@@ -874,7 +888,11 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onFetchCompleted(const library::LcscFetchedComp
             m_commitBtn->SetLabel(Wx("一键导入统一库"));
     }
     Layout();
-    setStatus(Wx("✓ 已完成拉取并按 Lixteen 统一规范转换，核对无误后点击「一键导入统一库」"));
+    if (m_commitBtn) m_commitBtn->Enable(header.error.empty());
+    if (!header.error.empty()) setStatus(Wx(header.error), true);
+    else if (!header.electrical_note.empty()) setStatus(Wx(header.electrical_note), false);
+    else if (header.needs_mapping) setStatus(Wx("导入时请确认原脚号与左奇右偶的映射"), true);
+    else setStatus(Wx("已完成拉取。入库前将复核封装、脚号与 3D 引用。"));
 }
 
 void LIXTEEN_LCSC_IMPORT_DIALOG::onCommitImport()
@@ -918,7 +936,7 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onCommitImport()
     if (m_purchaseCtrl) opts.extra_purchase_url = Utf8(m_purchaseCtrl->GetValue());
 
     const std::filesystem::path userLibRoot = m_host->GetUserLibraryRoot();
-    const auto res = library::CommitLcscImportToLibrary(toSave, m_host->GetPartsDatabase(), userLibRoot, opts);
+    const auto res = CommitSingleLcscItem(this, toSave, m_host->GetPartsDatabase(), userLibRoot, opts);
     if (!res.ok)
     {
         setStatus(Wx("入库失败：" + res.error), true);
@@ -940,11 +958,6 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onCommitImport()
         m_host->SyncAndBroadcastLibraryMutation(fpNick, false, false);
     }
 
-    const auto lrc = library::AuditLibraryItemLrc(
-        toSave.kicad_sym_entry, toSave.kicad_mod_text,
-        toSave.standardized_fp.fp_name, toSave.category, {}, "lcsc");
-    (void)m_host->GetPartsDatabase().SetPartVerifyStatus(
-        res.part_id, lrc.recommended_verify_status, lrc.summary);
     m_host->RefreshAllPartsLibraryViews();
 
     m_importedPartId = res.part_id;
@@ -962,7 +975,8 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onCommitImport()
     if (m_commitBtn) m_commitBtn->SetLabel(Wx("✓ 导入成功 (再次更新)"));
     if (m_cancelBtn) m_cancelBtn->SetLabel(Wx("完成关闭"));
     if (m_hitsList) m_hitsList->Refresh(false);
-    setStatus(Wx("✓ 已导入统一库：" + res.part_id + " (" + res.footprint_fpid + ")"), false, true);
+    setStatus(Wx((res.reused_existing_footprint ? "已复用 " : "已导入 ") + normCode + " · 待核查，悬停查看"), false, true);
+    ShowLcscReviewStatus(m_statusLbl, m_host->GetPartsDatabase(), res);
     Layout();
 }
 
@@ -1064,7 +1078,23 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onBatchImportChecked()
                 fetched.ok    = false;
                 fetched.error = "拉取异常";
             }
+            const bool refused = !fetched.ok &&
+                (fetched.error.find("HTTP 403") != std::string::npos ||
+                 fetched.error.find("HTTP 429") != std::string::npos);
             results.emplace_back(code, std::move(fetched));
+            if (refused)
+            {
+                // Keep unattempted rows selected. Do not continue fetching
+                // component data after a refusal on the model service.
+                const auto reason = results.back().second.error;
+                for (++i; i < codes.size(); ++i)
+                {
+                    library::LcscFetchedComponent pending;
+                    pending.error = "本批暂停，尚未请求。 " + reason;
+                    results.emplace_back(codes[i], std::move(pending));
+                }
+                break;
+            }
         }
 
         if (alive->IsCancelled()) return;
@@ -1087,20 +1117,27 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onBatchImportChecked()
             commitOpts.preserve_original_lcsc_symbol  = true;
             commitOpts.overwrite_existing_part        = true;
 
+            LcscBatchReview review;
             for (const auto& [code, fetched] : results)
             {
-                if (!fetched.ok) { ++failCnt; continue; }
-                const auto lrc = library::AuditLibraryItemLrc(
-                    fetched.kicad_sym_entry, fetched.kicad_mod_text,
-                    fetched.standardized_fp.fp_name, fetched.category, {}, "lcsc");
-                const auto res = library::CommitLcscImportToLibrary(
+                if (!fetched.ok)
+                {
+                    review.Reject(code, fetched.error);
+                    ++failCnt;
+                    continue;
+                }
+                const auto res = library::CommitLcscCandidate(
                     fetched, self->m_host->GetPartsDatabase(),
                     self->m_host->GetUserLibraryRoot(), commitOpts);
-                if (!res.ok) { ++failCnt; continue; }
+                if (!res.ok)
+                {
+                    review.Reject(code, res.error);
+                    ++failCnt;
+                    continue;
+                }
+                if (res.reused_existing_footprint) ++review.reused;
                 if (!res.saved_sym_lib_path.empty()) { symTouched = true; lastSymPath = res.saved_sym_lib_path; }
                 if (!res.saved_mod_path.empty()) { fpTouched = true; lastFpDir = res.saved_mod_path.parent_path(); }
-                (void)self->m_host->GetPartsDatabase().SetPartVerifyStatus(
-                    res.part_id, lrc.recommended_verify_status, lrc.summary);
                 self->m_importedPartId = res.part_id;
                 self->m_importedFpFpid = res.footprint_fpid;
                 importedCodes.push_back(code);
@@ -1149,9 +1186,10 @@ void LIXTEEN_LCSC_IMPORT_DIALOG::onBatchImportChecked()
             if (self->m_hitsList) self->m_hitsList->Refresh(false);
             self->updateBatchToolbarUi();
 
-            std::string summary = "✓ 批量导入成功 " + std::to_string(okCnt) + " 项";
-            if (failCnt > 0) summary += "，失败 " + std::to_string(failCnt) + " 项（未成功项保留勾选）";
+            const auto summary = review.Summary(okCnt, failCnt);
             self->setStatus(Wx(summary), failCnt > 0, okCnt > 0 && failCnt == 0);
+            if (self->m_statusLbl && !review.reasons.empty())
+                self->m_statusLbl->SetToolTip(Wx(review.reasons));
             self->Layout();
         });
     });

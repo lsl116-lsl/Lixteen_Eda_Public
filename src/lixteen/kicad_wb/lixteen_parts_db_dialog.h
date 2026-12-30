@@ -27,6 +27,7 @@ class wxWrapSizer;
 namespace lixteen::wb
 {
 
+class DeviceCenterPanel;
 class CategoryTreeListBox;
 class GlobalSymbolListBox;
 class FootprintListBox;
@@ -92,6 +93,8 @@ public:
 
     // Programmatic inspection & automation helpers (kept 100% compatible with autotests & host)
     void        SelectMainTab(int aTabIndex);
+    void        ShowDeviceCenter(const std::string& category = {}, const std::string& query = {});
+    DeviceCenterPanel* DeviceCenter() const { return m_center; }
     void        SelectGlobalLibSubMode(int aMode);  // 0=Global Symbols, 1=Global Footprints
     void        SetFootprintFilter(const std::string& aMount,
                                    const std::string& aFamily,
@@ -107,7 +110,7 @@ public:
     void        RefreshDatabaseViews();
     void        ApplyWorkbenchTheme(bool aDark)
     {
-        if (m_dark != aDark || !m_tabSubtreeThemed[std::clamp(m_activeTab, 0, 2)])
+        if (m_dark != aDark || !m_tabSubtreeThemed[std::clamp(m_activeTab, 0, 3)])
             applyTheme(aDark);
     }
     std::size_t GetVisibleFootprintCount() const { return m_filteredFootprints.size(); }
@@ -121,7 +124,8 @@ public:
     void        SetAutoWritebackToDbEnabled(bool aEnabled);
     bool        IsAutoWritebackToDbEnabled() const { return m_schAutoWritebackToDb; }
     bool        ExportVerifiedSchematicBomCsv(const std::filesystem::path& aCsvPath,
-                                              bool                         aJlcpcbFormat = true);
+                                              bool                         aJlcpcbFormat = true,
+                                              bool                         aEngineering = false);
     std::string GetSelectedFootprintId() const;
 
 private:
@@ -137,7 +141,7 @@ private:
     void showImportSuccessBanner(const wxString& aBadgeText, const wxString& aMsg);
     void joinWorker();
 
-    // Flat top tab synchronization (Studio: 0=器件库, 1=符号库, 2=封装库, 3=工程 BOM)
+    // Studio tabs: parts, symbols, footprints, project BOM. Resource details belong to parts.
     void selectVisualTab(int aVisualIndex);
     void syncVisualTabSelection();
     void updateActiveTabLayout();
@@ -178,6 +182,11 @@ private:
     void saveCustomSymbolFromCard();
     void deleteSelectedGlobalSymbol();
     void jumpToPartsReusingSymbol(const std::string& aSymId);
+    void choosePartSymbol();
+    void applyPersonalDraft();
+    void updateDraftButton(const std::string& pid);
+    void choosePartResource(bool model);
+    void copyPartResource(const library::PartRecord& part,bool symbol);
     void createNewPartReusingSymbol(const library::SymbolRecord& aSym);
 
     // Global Footprints
@@ -190,8 +199,6 @@ private:
     void bindLocal3dModelForSelectedFootprint();
     void generateParametric3dForSelectedFootprint();
     void unbind3dModelForSelectedFootprint();
-    void selectFootprintDensityVariant(const std::string& aTargetTier);
-    void switchSelectedFootprintDensityVariant();
     void toggleCustomFootprintCard(bool aCreateNew = false);
     void saveCustomFootprintFromCard();
     void deleteSelectedGlobalFootprint();
@@ -245,7 +252,7 @@ private:
     LIXTEEN_WORKBENCH_HOST* m_host = nullptr;
     Mode                    m_mode = Mode::Studio;
     bool                    m_dark = true;
-    int                     m_activeTab = 1;      // 0=Global(Sym/Fp), 1=Parts, 2=SchParams
+    int                     m_activeTab = 1;      // 0=Global(Sym/Fp), 1=Parts, 2=SchParams, 3=Resource links
     int                     m_globalLibMode = 0;  // 0=Symbols, 1=Footprints
     int                     m_hintPinCount = 0;
     std::string             m_initialFpid;
@@ -336,6 +343,14 @@ private:
     double                                m_fpPitchMm = 0.0;
     double                                m_fpMaxHeightMm = 0.0;
     bool                                  m_fpHas3dOnly = false;
+    enum class ReviewFilter : unsigned char { All, Candidate, Formal, Error };
+    ReviewFilter                          m_fpReview = ReviewFilter::All;
+    const char* footprintReviewKey() const
+    {
+        return m_fpReview == ReviewFilter::Formal ? "verified" :
+               m_fpReview == ReviewFilter::Candidate ? "unverified" :
+               m_fpReview == ReviewFilter::Error ? "error" : "";
+    }
     std::string                           m_fpSortMode;
     std::string                           m_selectedFpId;
     library::FootprintComponentFilterSpec m_fpCompFilter;
@@ -541,7 +556,9 @@ private:
     MacToolbarButton* m_applySyncPcbBtn = nullptr;
     MacToolbarButton* m_nativeFallbackBtn = nullptr;
     MacToolbarButton* m_primaryCloseBtn = nullptr;
-    bool              m_tabSubtreeThemed[3] = {false, false, false};
+    bool              m_tabSubtreeThemed[4] = {};
+    DeviceCenterPanel* m_center = nullptr;
+    MacToolbarButton* m_linksBtn = nullptr;
 };
 
 }  // namespace lixteen::wb

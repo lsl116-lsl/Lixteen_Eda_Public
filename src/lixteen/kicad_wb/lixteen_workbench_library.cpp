@@ -1,5 +1,12 @@
+#include "lixteen/library/symbol_defaults.h"
+#include "kicad_wb/lixteen_project_binding.h"
+#include "kicad_wb/lixteen_sequoia_confirm.h"
+#include "lixteen/library/project_binding.h"
+#include "library/stock_part_binding.h"
+#include "kicad_wb/lixteen_candidate_dialog.h"
 // Lixteen EDA Workbench Host — Parts Library, Quick Parts, LCSC, Wizards & Standard Library CRUD domain.
 #include "kicad_wb/lixteen_workbench_host_internal.h"
+#include "lixteen/library/connector_import.h"
 #include "kicad_wb/lixteen_lcsc_browser_dialog.h"
 #include "lixteen/pcb/component_dnp_policy.h"
 #include <lixteen/contracts/library_contract.h>
@@ -126,6 +133,11 @@ void TriggerImportAndPlaceOnActiveCanvas(LIXTEEN_WORKBENCH_HOST* aHost,
 {
     if (!aHost) return;
     aHost->RefreshAllPartsLibraryViews();
+    if (!aHost->GetPartsDatabase().CanUseCandidate(aPartId,{},aFootprintFpid))
+    {
+        aHost->DetachPartsLibraryWindow("parts",{},aPartId.empty()?aFootprintFpid:aPartId);
+        return;
+    }
     HideFloatingPartsStudioForCanvasPlace(aHost);
 
     KIWAY_PLAYER* activePl = aHost->ActivePlayer();
@@ -146,7 +158,7 @@ void TriggerImportAndPlaceOnActiveCanvas(LIXTEEN_WORKBENCH_HOST* aHost,
         {
             (void)aHost->PlaceGlobalFootprintInPcb(
                 fpid,
-                part ? part->value : std::string(),
+                part ? lixteen::library::PlacementValue(*part) : std::string(),
                 part ? part->part_id : aPartId,
                 part ? part->lcsc_part : std::string(),
                 part ? part->mpn : std::string(),
@@ -433,11 +445,11 @@ const std::vector<LixteenQuickPartPreset>& LIXTEEN_WORKBENCH_HOST::BuiltinQuickP
 {
     static const std::vector<LixteenQuickPartPreset> kPresets = {
         // 1. 基础器件 (Basic Passives, Magnetics, Crystals & Diodes)
-        {"R", "basic", "R 电阻", "电阻 R · 10k  (0603)", "R", "10k", "R_0603", "快捷放置 10k 贴片电阻 (0603)", false},
-        {"R_0402", "basic", "R 0402 电阻", "电阻 R · 4.7k  (0402)", "R", "4.7k", "R_0402", "快捷放置 4.7k 高密度贴片电阻 (0402)", false},
-        {"C", "basic", "C 电容", "去耦电容 C · 100nF  (0603)", "C", "100nF", "C_0603", "快捷放置 100nF 贴片电容 (0603)", false},
-        {"C_BULK", "basic", "C 储能电容", "储能电容 C · 10uF  (0805)", "C", "10uF", "C_0805", "快捷放置 10uF 滤波储能电容 (0805)", false},
-        {"L", "basic", "L 电感", "功率电感 L · 10uH  (0805)", "L", "10uH", "L_0805", "快捷放置 10uH 功率电感 (0805)", false},
+        {"R", "basic", "R 电阻 · 10k", "电阻 R · 10k（待选型）", "R", "10k", "", "仅放置电阻符号，封装及模型随器件中心选型确定", false},
+        {"R_0402", "basic", "R 电阻 · 4.7k", "电阻 R · 4.7k（待选型）", "R", "4.7k", "", "仅放置电阻符号，封装及模型随器件中心选型确定", false},
+        {"C", "basic", "C 电容 · 100nF", "电容 C · 100nF（待选型）", "C", "100nF", "", "仅放置电容符号，封装及模型随器件中心选型确定", false},
+        {"C_BULK", "basic", "C 电容 · 10uF", "电容 C · 10uF（待选型）", "C", "10uF", "", "仅放置电容符号，封装及模型随器件中心选型确定", false},
+        {"L", "basic", "L 电感 · 10uH", "电感 L · 10uH（待选型）", "L", "10uH", "", "仅放置电感符号，封装及模型随器件中心选型确定", false},
         {"FB", "basic", "FB 磁珠", "磁珠 FB · 600R@100M  (0603)", "FB", "600R@100M", "L_0603", "快捷放置 600Ω 电源滤波磁珠 (0603)", false},
         {"CRYSTAL", "basic", "晶振 Crystal", "无源晶振 Y · 8MHz  (SMD-3225)", "Crystal", "8MHz", "Crystal_SMD_3225_2Pin", "快捷放置 8MHz 两脚无源晶振 (SMD-3225)", false},
         {"D", "basic", "D 二极管", "开关二极管 1N4148  (SOD-123)", "D", "1N4148", "D_SOD123", "快捷放置 1N4148 开关二极管 (SOD-123)", false},
@@ -458,7 +470,7 @@ const std::vector<LixteenQuickPartPreset>& LIXTEEN_WORKBENCH_HOST::BuiltinQuickP
         {"IC_OPAMP_358", "ic", "双运放 LM358", "通用双运放 · LM358  (SOIC-8)", "LM358", "LM358", "SOIC-8", "快捷放置 LM358 双路运算放大器 (SOIC-8)", false},
         {"IC_USB_CH340N", "ic", "USB转串口 CH340N", "USB 转串口桥接 · CH340N  (SOIC-8)", "CH340N", "CH340N", "SOIC-8", "快捷放置 CH340N 免晶振 USB 转串口芯片 (SOIC-8)", false},
         {"IC_EEPROM_24C02", "ic", "EEPROM AT24C02", "I2C 存储器 · AT24C02  (SOIC-8)", "AT24C02", "AT24C02", "SOIC-8", "快捷放置 AT24C02 2Kbit I2C EEPROM (SOIC-8)", false},
-        {"IC_MCU_QFN16", "ic", "通用 MCU QFN-16", "通用微控制器 · MCU 16Pin  (QFN-16)", "MCU_Generic_16", "MCU_QFN16", "QFN-16", "快捷放置通用 16 引脚 MCU 核心框架 (QFN-16)", false},
+        {"IC_MCU_QFN16", "ic", "示例 MCU · 16 脚", "示例 MCU · 16 脚（仅绘图）", "MCU_Generic_16", "MCU_Generic_16", "", "仅用于绘图，不进入 PCB 或 BOM。请用实际型号替换", false},
 
         // 4. 电源与地 (Power Rails, Grounds & ERC Power Flag)
         {"GND", "power", "GND", "数字地 · GND", "GND", "GND", "", "快捷放置 GND 数字参考地", true},
@@ -536,7 +548,7 @@ bool LIXTEEN_WORKBENCH_HOST::TriggerQuickPlaceSchematicPart(
         {"is_power", it->is_power},
         {"interactive", !aBatchNonInteractive},
     };
-    if (!it->is_power)
+    if (!it->is_power && !it->footprint.empty())
     {
         if (const auto* dbPart = GetPartsDatabase().MatchBestPart(it->lib_id, it->value, it->footprint))
         {
@@ -766,6 +778,8 @@ std::string LIXTEEN_WORKBENCH_HOST::ProvisionDatabaseFootprintForActiveProject(
         return {};
     }
 
+    if (lixteen::library::ProjectBinding::managed(raw)) return {};
+    if (!GetPartsDatabase().CanUseCandidate({},{},raw)) return {};
     if (!m_managerFrame || !m_managerFrame->IsProjectActive())
     {
         return raw;
@@ -1148,10 +1162,6 @@ void LIXTEEN_WORKBENCH_HOST::DetachPartsLibraryWindow(const std::string& aInitia
             m_partsStudioDlg->RefreshDatabaseViews();
             m_partsStudioDlg->SelectMainTab(2);
         }
-        else if (aInitialTab == "parts")
-        {
-            m_partsStudioDlg->SelectMainTab(1);
-        }
         else if (aInitialTab == "symbols")
         {
             m_partsStudioDlg->SelectGlobalLibSubMode(0);
@@ -1170,8 +1180,7 @@ void LIXTEEN_WORKBENCH_HOST::DetachPartsLibraryWindow(const std::string& aInitia
 
     if (!aCategory.empty() || !aQuery.empty())
     {
-        m_partsStudioDlg->SelectMainTab(1);
-        m_partsStudioDlg->SetPartFilter(aCategory, false, aQuery);
+        m_partsStudioDlg->ShowDeviceCenter(aCategory,aQuery);
     }
 
     // Modeless non-blocking show so user can keep operating Schematic & continuously placing parts!
@@ -2068,8 +2077,8 @@ bool LIXTEEN_WORKBENCH_HOST::SaveAndSyncGlobalSymbolToDisk(
         std::set<std::string>  usedPinNumbers;
         std::set<std::string>  usedPinNames;
         double                 minPinY  = 0.0;
-        double                 leftTipX = -7.62;
-        double                 pinLenMm = 2.54;
+        double                 leftTipX = -5.08 - lixteen::library::kDefaultPinLengthMm;
+        double                 pinLenMm = lixteen::library::kDefaultPinLengthMm;
         bool                   sawAnyPin = false;
 
         for (std::size_t pPos = 0; pPos < existingSymBlock.size();)
@@ -2353,40 +2362,38 @@ bool LIXTEEN_WORKBENCH_HOST::SaveAndSyncGlobalSymbolToDisk(
     return true;
 }
 
+// Library editors own global assets, not project documents. The schematic and
+// PCB workspace router deliberately requires a project, so never dispatch a
+// library frame through it, even on the very first open after launch.
+namespace
+{
+bool ShowLibraryEditor(KICAD_MANAGER_FRAME* frame,FRAME_T type)
+{
+    if (!frame || (type!=FRAME_SCH_SYMBOL_EDITOR && type!=FRAME_FOOTPRINT_EDITOR)) return false;
+    KIWAY_PLAYER* editor=frame->Kiway().Player(type,true);
+    if (!editor) return false;
+    if (editor->IsIconized()) editor->Iconize(false);
+    editor->Show(true);
+    editor->Raise();
+    return true;
+}
+}
+
 void LIXTEEN_WORKBENCH_HOST::OpenNativeSymbolEditor()
 {
-    if (!m_managerFrame) return;
-    if (!SwitchToOrOpenPlayer(FRAME_SCH_SYMBOL_EDITOR))
-    {
-        if (KIWAY_PLAYER* pl = m_managerFrame->Kiway().Player(FRAME_SCH_SYMBOL_EDITOR, true))
-        {
-            pl->Show(true);
-            pl->Raise();
-        }
-    }
+    ShowLibraryEditor(m_managerFrame,FRAME_SCH_SYMBOL_EDITOR);
 }
 
 void LIXTEEN_WORKBENCH_HOST::OpenNativeFootprintEditor()
 {
-    if (!m_managerFrame) return;
-    if (!SwitchToOrOpenPlayer(FRAME_FOOTPRINT_EDITOR))
-    {
-        if (KIWAY_PLAYER* pl = m_managerFrame->Kiway().Player(FRAME_FOOTPRINT_EDITOR, true))
-        {
-            pl->Show(true);
-            pl->Raise();
-        }
-    }
+    ShowLibraryEditor(m_managerFrame,FRAME_FOOTPRINT_EDITOR);
 }
 
 bool LIXTEEN_WORKBENCH_HOST::OpenSymbolInNativeEditor(const std::string& aSymbolId)
 {
-    if (!m_managerFrame) return false;
-    if (aSymbolId.empty())
-    {
-        OpenNativeSymbolEditor();
-        return true;
-    }
+    // Initialize the editor adapter before registering a new personal library.
+    if (!ShowLibraryEditor(m_managerFrame,FRAME_SCH_SYMBOL_EDITOR)) return false;
+    if (aSymbolId.empty()) return true;
 
     std::string fullSymId = aSymbolId;
     if (const auto* sRec = GetPartsDatabase().FindSymbol(aSymbolId))
@@ -2406,7 +2413,6 @@ bool LIXTEEN_WORKBENCH_HOST::OpenSymbolInNativeEditor(const std::string& aSymbol
         RegisterUserLibraryTableEntry(libNick, symLibPath, true);
     }
 
-    OpenNativeSymbolEditor();
     std::string payload = "LIXTEEN_OPEN_SYMBOL:" + resolvedId;
     m_managerFrame->Kiway().ExpressMail(FRAME_SCH_SYMBOL_EDITOR, MAIL_LIXTEEN_RUN_CHECK, payload, m_managerFrame);
     const nlohmann::json reply = nlohmann::json::parse(payload, nullptr, false);
@@ -2415,12 +2421,9 @@ bool LIXTEEN_WORKBENCH_HOST::OpenSymbolInNativeEditor(const std::string& aSymbol
 
 bool LIXTEEN_WORKBENCH_HOST::OpenFootprintInNativeEditor(const std::string& aFootprintIdOrFpid)
 {
-    if (!m_managerFrame) return false;
-    if (aFootprintIdOrFpid.empty())
-    {
-        OpenNativeFootprintEditor();
-        return true;
-    }
+    // Initialize the editor adapter before registering a new personal library.
+    if (!ShowLibraryEditor(m_managerFrame,FRAME_FOOTPRINT_EDITOR)) return false;
+    if (aFootprintIdOrFpid.empty()) return true;
 
     std::string fullFpid = aFootprintIdOrFpid;
     if (const auto* fRec = GetPartsDatabase().FindFootprint(aFootprintIdOrFpid))
@@ -2439,7 +2442,6 @@ bool LIXTEEN_WORKBENCH_HOST::OpenFootprintInNativeEditor(const std::string& aFoo
         RegisterUserLibraryTableEntry(libNick, prettyDir, false);
     }
 
-    OpenNativeFootprintEditor();
     std::string payload = "LIXTEEN_OPEN_FOOTPRINT:" + resolvedFpid;
     m_managerFrame->Kiway().ExpressMail(FRAME_FOOTPRINT_EDITOR, MAIL_LIXTEEN_RUN_CHECK, payload, m_managerFrame);
     const nlohmann::json reply = nlohmann::json::parse(payload, nullptr, false);
@@ -2450,6 +2452,7 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceGlobalSymbolInSchematic(const std::string& aSy
                                                           const std::string& aDefaultFp,
                                                           const std::string& aValue)
 {
+    if (!GetPartsDatabase().CanUseCandidate({},aSymbolId,aDefaultFp)) return false;
     if (!m_managerFrame || !m_managerFrame->IsProjectActive())
     {
         LixteenShowMessageBox(wxString::FromUTF8("请先打开或新建工程，再放置原理图符号。"),
@@ -2513,6 +2516,7 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceGlobalFootprintInPcb(const std::string& aFootp
                                                        const std::string& aMpn,
                                                        const std::string& aManufacturer)
 {
+    if (!GetPartsDatabase().CanUseCandidate(aPartId,{},aFootprintIdOrFpid)) return false;
     if (!m_managerFrame || !m_managerFrame->IsProjectActive())
     {
         LixteenShowMessageBox(wxString::FromUTF8("请先打开或新建工程，再放置 PCB 封装。"),
@@ -2520,11 +2524,32 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceGlobalFootprintInPcb(const std::string& aFootp
         return false;
     }
 
+    std::optional<lixteen::library::LockedDevice> locked;
+    using PB=lixteen::library::ProjectBinding;
+    if (!aPartId.empty() && (GetPartsDatabase().FindPartCopy(aPartId) || PB::managed(aPartId)))
+    {
+        try
+        {
+            auto root=std::filesystem::path(m_managerFrame->Prj().GetProjectPath().wc_str());
+            auto& database=GetPartsDatabase();
+            locked=PB::managed(aPartId) ? PB::Read(root,aFootprintIdOrFpid) : PB::Place(database,root,aPartId);
+            if (!locked->released || (PB::managed(aPartId) && aPartId!=locked->key) ||
+                PB::Withdrawn(database,*locked)) return false;
+            lixteen::wb::bound::Register(root,*locked);
+        }
+        catch (const std::exception& e)
+        {
+            lixteen::wb::ShowSequoiaNotice(m_managerFrame,"未放置 PCB 器件",e.what());
+            return false;
+        }
+    }
+    else if (PB::managed(aFootprintIdOrFpid)) return false;
     std::string fullFpid = aFootprintIdOrFpid;
     if (const auto* fRec = GetPartsDatabase().FindFootprint(aFootprintIdOrFpid))
     {
         if (!fRec->kicad_fpid.empty()) fullFpid = fRec->kicad_fpid;
     }
+    if (locked) fullFpid=locked->footprintId();
     if (fullFpid.empty()) return false;
     if (fullFpid.find(':') == std::string::npos)
     {
@@ -2542,7 +2567,7 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceGlobalFootprintInPcb(const std::string& aFootp
 
     if (!openOrEnsurePlayer(FRAME_PCB_EDITOR, true)) return false;
 
-    const nlohmann::json req = {
+    nlohmann::json req = {
         {"fpid", fullFpid},
         {"value", aValue},
         {"part_id", aPartId},
@@ -2550,6 +2575,7 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceGlobalFootprintInPcb(const std::string& aFootp
         {"mpn", aMpn},
         {"manufacturer", aManufacturer},
     };
+    if (locked) req.update(lixteen::wb::bound::Fields(*locked,locked->sku));
     std::string mailPayload = "LIXTEEN_QUICK_PLACE_FOOTPRINT:" + req.dump();
     m_managerFrame->Kiway().ExpressMail(FRAME_PCB_EDITOR, MAIL_LIXTEEN_RUN_CHECK, mailPayload, m_managerFrame);
     const nlohmann::json reply = nlohmann::json::parse(mailPayload, nullptr, false);
@@ -2849,30 +2875,31 @@ int LIXTEEN_WORKBENCH_HOST::ToggleSelectedSchematicFootprintDensity(std::string*
         return 0;
     }
 
+    int selected = 0;
     nlohmann::json updates = nlohmann::json::array();
     for (const auto& item : schArr)
     {
         if (!item.is_object() || !item.value("is_selected", false)) continue;
-        const std::string fp = item.value("footprint", std::string());
-        if (fp.empty()) continue;
-        const std::string curTier = lixteen::library::ExtractFootprintDensityTier(fp);
-        const std::string newTier = (curTier == "HD") ? "N" : "HD";
-        const std::string toggled = lixteen::library::ApplyFootprintDensitySuffix(fp, newTier);
-        const std::string prov    = ProvisionDatabaseFootprintForActiveProject(toggled);
+        ++selected;
+        const auto target = GetPartsDatabase().FindDensityVariant(item.value("footprint", std::string()), "N");
+        const auto uuid = item.value("uuid", std::string());
+        if (!target || uuid.empty()) continue;
         updates.push_back({
-            {"uuid", item.value("uuid", std::string())},
+            {"uuid", uuid},
             {"ref", item.value("ref", std::string())},
-            {"footprint", prov.empty() ? toggled : prov},
+            {"footprint", target->kicad_fpid},
         });
     }
     if (updates.empty())
     {
-        if (aOutSummary) *aOutSummary = "请先在原理图中选中带封装的器件";
+        if (aOutSummary) *aOutSummary = "选中器件中没有可精确迁移的旧版封装，未更改";
         return 0;
     }
     int updated = 0;
-    (void)BatchUpdateActiveSchematicComponentsJson(updates, "切换标准/高密 (_HD) 封装", &updated);
-    const std::string summary = "已切换 " + std::to_string(updated) + " 个选中器件的封装密度（BOM 将自动合并同规格标准件与高密件）";
+    const bool ok = BatchUpdateActiveSchematicComponentsJson(updates, "旧封装迁移到标准版", &updated);
+    const std::string summary = (ok ? std::string("已更新 ") : std::string("迁移未完整完成，已更新 ")) +
+        std::to_string(updated) + " 个，跳过或未更新 " + std::to_string(selected - updated) +
+        " 个。请同步 PCB 并检查焊盘、走线和 DRC。";
     if (aOutSummary) *aOutSummary = summary;
     return updated;
 }
@@ -2912,12 +2939,57 @@ bool LIXTEEN_WORKBENCH_HOST::ShowQuickPartSwapModal(wxWindow*                   
 {
     RefreshPartsDatabaseWorkspaceScan();
     wxWindow* parent = aParent ? aParent : static_cast<wxWindow*>(m_managerFrame);
+    const auto previous=aInOutPayload;
     lixteen::wb::LIXTEEN_QUICK_PART_SWAP_DIALOG dlg(parent, this, aInOutPayload);
     if (dlg.ShowModal() == wxID_OK)
     {
         aInOutPayload = dlg.GetPayload();
         aInOutPayload.open_full_properties = dlg.ShouldOpenFullProperties();
-        if (!aInOutPayload.open_full_properties && !aInOutPayload.footprint.empty())
+        if (aInOutPayload.open_full_properties) return true;
+        using namespace lixteen::wb;
+        using PB=lixteen::library::ProjectBinding;
+        if (PB::managed(previous.footprint) || PB::managed(previous.part_id))
+        {
+            try
+            {
+                if (!ActiveWorkspaceProject()) throw std::runtime_error("请先打开当前工程");
+                auto root=ActiveWorkspaceProject()->project_dir;
+                auto& p=aInOutPayload;
+                const bool keep=previous.part_id==p.part_id;
+                if (keep && (p.value!=previous.value || p.mpn!=previous.mpn ||
+                    p.manufacturer!=previous.manufacturer || p.footprint!=previous.footprint))
+                    throw std::runtime_error("型号和封装已锁定，请从正式目录选择替换器件");
+                auto d=keep ? PB::Read(root,previous.footprint) : PB::Place(GetPartsDatabase(),root,p.part_id);
+                nlohmann::json current;
+                if (!ListActiveSchematicComponentsJson(current)) throw std::runtime_error("无法定位原实例");
+                std::vector<lixteen::library::ProjectUse> uses;
+                for (const auto& v:current)
+                    if (v.value("ref",std::string())==previous.ref && v.value("part_id",std::string())==previous.part_id)
+                        uses.push_back(bound::Instance(v));
+                if (uses.size()!=1) throw std::runtime_error("实例已变化或位号不唯一");
+                auto changes=PB::Plan(root,uses,d,keep ? p.lcsc_part : d.sku,&GetPartsDatabase());
+                if (!bound::Confirm(parent,changes)) return false;
+                nlohmann::json check;
+                if (!ActiveWorkspaceProject() || ActiveWorkspaceProject()->project_dir!=root ||
+                    !ListActiveSchematicComponentsJson(check) || check!=current ||
+                    PB::Withdrawn(GetPartsDatabase(),PB::Read(root,d.footprintId())))
+                    throw std::runtime_error("工程或资格变化，请重新选择");
+                bound::Register(root,d);
+                p.part_id=d.key; p.footprint=d.footprintId(); p.mpn=p.value=d.mpn;
+                p.manufacturer=d.manufacturer; p.lcsc_part=changes.front().channel;
+                p.specs=d.specs; p.datasheet_url=d.datasheet; p.package_code=d.footprint;
+                p.writeback_to_local_db=false;
+                return true;
+            }
+            catch (const std::exception& e){ ShowSequoiaNotice(parent,"未替换",e.what()); return false; }
+        }
+        if (aInOutPayload.part_id.starts_with("INT_") || PB::managed(aInOutPayload.footprint) ||
+            !GetPartsDatabase().CanUseCandidate(aInOutPayload.part_id,{},aInOutPayload.footprint))
+        {
+            ShowSequoiaNotice(parent,"未替换","请先核实旧实例符号和器件绑定，不能直接套用候选。");
+            return false;
+        }
+        if (!aInOutPayload.footprint.empty())
         {
             const std::string provisioned =
                 ProvisionDatabaseFootprintForActiveProject(aInOutPayload.footprint);
@@ -3149,6 +3221,78 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterIpc7351Footprint(
         scope          = LIBRARY_TABLE_SCOPE::GLOBAL;
     }
 
+    using Package = lixteen::library::IpcPackageArchetype;
+    const bool paired = aParams.conn_rows == 2 &&
+        (aParams.archetype == Package::ConnectorTht || aParams.archetype == Package::ConnectorSmd);
+    if (!useProj)
+    {
+        // Generate into a disposable private directory. The import transaction
+        // publishes the accepted resources only, never a partially written pair.
+        using namespace lixteen::library;
+        struct Scratch
+        {
+            std::filesystem::path path;
+            ~Scratch(){std::error_code ec;std::filesystem::remove_all(path,ec);}
+        };
+        try
+        {
+            const auto folder=std::filesystem::temp_directory_path()/
+                ("vialeap-wizard-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            if (!std::filesystem::create_directory(folder)) throw std::runtime_error("无法建立向导临时目录");
+            Scratch temp{folder};
+            const auto files=WriteIpc7351FootprintAnd3d(aParams,folder/"Wizard.pretty","Wizard",
+                folder/"Wizard.3dshapes","${KIPRJMOD}/Wizard.3dshapes");
+            if (!files.ok) throw std::runtime_error(files.error);
+            std::filesystem::path symbol;
+            std::string name,error;
+            if (paired)
+            {
+                const auto spec=MakeHeaderSymbol(files.computed,files.kicad_fpid);
+                symbol=folder/"Wizard.kicad_sym";
+                if (!WriteTabularSymbolToKiCadLib(symbol,spec,&name,&error)) throw std::runtime_error(error);
+            }
+            auto draft=CandidateIntake::FromFiles(files.mod_path,symbol,name,files.step_path);
+            draft.source=IntakeSource::Manual;
+            draft.name=files.footprint_name;
+            if (paired) draft.category="connector_mech";
+            auto plan=CandidateIntake::Preview(GetPartsDatabase(),draft);
+            if (plan.error.empty()) plan=CandidateIntake::Commit(GetPartsDatabase(),draft,plan.token);
+            if (!plan.error.empty()) throw std::runtime_error(plan.error);
+            auto rec=GetPartsDatabase().FindExactFootprint(plan.fpId);
+            if (!rec) throw std::runtime_error("候选已写入，请刷新目录查找");
+            aOutFpid=plan.fpId;aOutFpName=plan.name;
+            aOutModPath=rec->disk_mod_path;aOutStepPath=rec->model_3d_path;
+            RefreshAllPartsLibraryViews();
+            return true;
+        }
+        catch (const std::exception& e){if (aOutErr) *aOutErr=e.what();return false;}
+    }
+    if (paired)
+    {
+        const auto check = lixteen::library::ComputeIpc7351Footprint(aParams);
+        if (!check.ok)
+        {
+            if (aOutErr) *aOutErr = check.error;
+            return false;
+        }
+        std::error_code existsError;
+        if (std::filesystem::exists(prettyDir / (check.resolved_name + ".kicad_mod"), existsError) || existsError ||
+            std::filesystem::exists(modelDir / (check.resolved_name + ".step"), existsError) || existsError ||
+            std::filesystem::exists(modelDir / (check.resolved_name + ".wrl"), existsError) || existsError)
+        {
+            if (aOutErr) *aOutErr = "已存在同名封装或模型，或无法检查目录，请核对后另取名称";
+            return false;
+        }
+        const auto symbolFile = useProj ? tableDir / (nick + ".kicad_sym")
+                                       : GetUserLibraryRoot() / "symbols/LX_SYM_User.kicad_sym";
+        const auto name = lixteen::library::MakeHeaderSymbol(check, nick + ":" + check.resolved_name).symbol_name;
+        if (ReadWholeTextFile(symbolFile).find("(symbol \"" + name + "\"") != std::string::npos)
+        {
+            if (aOutErr) *aOutErr = "已存在同名符号 " + name + "，请另取封装名以保留原引脚映射";
+            return false;
+        }
+    }
+
     const auto written =
         lixteen::library::WriteIpc7351FootprintAnd3d(aParams, prettyDir, nick, modelDir, modelUriPrefix);
     if (!written.ok)
@@ -3238,7 +3382,18 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterIpc7351Footprint(
         fpRec.source_kind       = "user";
         fpRec.disk_mod_path     = written.mod_path;
         fpRec.model_3d_path     = written.step_path;
-        (void)GetPartsDatabase().UpsertCustomFootprint(fpRec, nullptr);
+        if (!GetPartsDatabase().UpsertCustomFootprint(fpRec, aOutErr)) return false;
+    }
+    if (paired)
+    {
+        auto spec = lixteen::library::MakeHeaderSymbol(written.computed, written.kicad_fpid);
+        std::string symbolId, partId, error;
+        std::filesystem::path symbolFile;
+        if (!GenerateAndRegisterTabularSymbol(spec, useProj, symbolId, partId, symbolFile, &error))
+        {
+            if (aOutErr) *aOutErr = "已写入封装，配对符号未完成：" + error;
+            return false;
+        }
     }
     SyncAndBroadcastLibraryMutation(nick, false, false);
     InvalidateWorkspaceScanCooldown();
@@ -3265,6 +3420,17 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterTabularSymbol(
     std::string&                             aOutPartId,
     std::filesystem::path&                   aOutSymLibPath,
     std::string*                             aOutErr)
+{
+    return GenerateAndRegisterTabularSymbol(aSpec,aWriteToProjectLib,aOutSymLibId,aOutPartId,aOutSymLibPath,aOutErr,false);
+}
+
+bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterTabularSymbol(
+    const lixteen::library::SymbolTableSpec& aSpec,
+    bool                                     aWriteToProjectLib,
+    std::string&                             aOutSymLibId,
+    std::string&                             aOutPartId,
+    std::filesystem::path&                   aOutSymLibPath,
+    std::string*                             aOutErr, bool aSymbolOnly)
 {
     const bool hasProj = (m_managerFrame && m_managerFrame->IsProjectActive());
     const bool useProj = aWriteToProjectLib && hasProj;
@@ -3295,6 +3461,13 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterTabularSymbol(
         tableDir   = std::filesystem::path(PATHS::GetUserSettingsPath().wc_str());
         uriStr     = "${KICAD10_SYMBOL_DIR}/LX_SYM_User.kicad_sym";
         scope      = LIBRARY_TABLE_SCOPE::GLOBAL;
+    }
+
+    if (aSymbolOnly && (useProj || aSpec.symbol_name.empty() ||
+        GetPartsDatabase().FindSymbol(nick+":"+aSpec.symbol_name)))
+    {
+        if (aOutErr) *aOutErr="请填写新的个人符号名，已有符号请直接选择";
+        return false;
     }
 
     std::string resolvedSymName;
@@ -3389,7 +3562,7 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterTabularSymbol(
         symRec.symbol_name          = resolvedSymName;
         symRec.display_name         = resolvedSymName;
         symRec.category             = aSpec.category.empty() ? "power_ic" : aSpec.category;
-        symRec.archetype            = "ic";
+        symRec.archetype            = aSpec.category == "connector_mech" ? "connector" : "ic";
         symRec.reference_prefix     = aSpec.reference_prefix.empty() ? "U" : aSpec.reference_prefix;
         symRec.pin_count            = static_cast<int>(aSpec.pins.size());
         symRec.unit_count           = maxU;
@@ -3398,8 +3571,8 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterTabularSymbol(
         symRec.keywords             = resolvedSymName + " " + aSpec.mpn + " " + aSpec.manufacturer;
         symRec.source_kind          = "user";
         symRec.disk_sym_lib_path    = symLibPath;
-        (void)GetPartsDatabase().UpsertGlobalSymbol(symRec, nullptr);
-        (void)GetPartsDatabase().UpsertCustomPart(pr, nullptr);
+        if (!GetPartsDatabase().UpsertGlobalSymbol(symRec, aOutErr) ||
+            (!aSymbolOnly && !GetPartsDatabase().UpsertCustomPart(pr, aOutErr))) return false;
     }
     else
     {
@@ -3409,12 +3582,12 @@ bool LIXTEEN_WORKBENCH_HOST::GenerateAndRegisterTabularSymbol(
     SyncAndBroadcastLibraryMutation(nick, true, false);
     InvalidateWorkspaceScanCooldown();
     RefreshAllPartsLibraryViews();
-    aOutPartId = pr.part_id;
+    aOutPartId = aSymbolOnly ? std::string{} : pr.part_id;
 
     AppendSystemConsoleMessage(
         lixteen::workbench::DiagnosticSeverity::Info,
         "M91_SYMWIZ",
-        "制表建库生成符号并入 BOM 库",
+        aSymbolOnly ? "新增个人符号" : "制表建库生成符号并入 BOM 库",
         aOutSymLibId + " -> " + aOutPartId,
         lixteen::workbench::FocusTarget{});
     return true;
@@ -3506,6 +3679,7 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceDatabasePartInSchematic(const std::string& aPa
                                                           bool               aPlaceAllUnits,
                                                           bool               aBatchPlaceAllUnits)
 {
+    if (!GetPartsDatabase().CanUseCandidate(aPartId)) return false;
     if (!m_managerFrame || !m_managerFrame->IsProjectActive())
     {
         if (!aBatchNonInteractive)
@@ -3518,11 +3692,35 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceDatabasePartInSchematic(const std::string& aPa
     }
 
     const std::filesystem::path activeProjDir(m_managerFrame->Prj().GetProjectPath().wc_str());
-    const auto* part = GetPartsDatabase().FindPart(aPartId);
-    if (!part)
+    if (GetPartsDatabase().FindPartCopy(aPartId))
     {
-        part = FindProjectTransientWizardPart(activeProjDir, aPartId);
+        // Commit a project-local version before dispatch. The KiCad instance owns
+        // PartID and the qualified footprint, so undo restores both together.
+        using namespace lixteen::wb;
+        try
+        {
+            auto d=lixteen::library::ProjectBinding::Place(GetPartsDatabase(),activeProjDir,aPartId);
+            if (!openOrEnsurePlayer(FRAME_SCH,!aBatchNonInteractive)) return false;
+            bound::Register(activeProjDir,d);
+            auto request=bound::Fields(d,d.sku);
+            request["lib_id"]=d.symbolId();
+            request["interactive"]=!aBatchNonInteractive;
+            request["unit"]=std::max(1,aUnit);
+            request["place_all_units"]=aPlaceAllUnits;
+            request["batch_place_all_units"]=aBatchPlaceAllUnits;
+            std::string mail="LIXTEEN_QUICK_PLACE:"+request.dump();
+            m_managerFrame->Kiway().ExpressMail(FRAME_SCH,MAIL_LIXTEEN_RUN_CHECK,mail,m_managerFrame);
+            auto reply=nlohmann::json::parse(mail,nullptr,false);
+            if (!reply.is_object() || !reply.value("ok",false)) throw std::runtime_error("原理图未接受工程锁定版本");
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            if (!aBatchNonInteractive) ShowSequoiaNotice(m_managerFrame,"未放置",e.what());
+            return false;
+        }
     }
+    const auto* part = FindProjectTransientWizardPart(activeProjDir, aPartId);
     if (!part)
     {
         return false;
@@ -3591,7 +3789,7 @@ bool LIXTEEN_WORKBENCH_HOST::PlaceDatabasePartInSchematic(const std::string& aPa
 
     const nlohmann::json req = {
         {"lib_id", resolvedIds.front()},
-        {"value", part->value},
+        {"value", lixteen::library::PlacementValue(*part)},
         {"footprint", finalFp},
         {"is_power", false},
         {"interactive", !aBatchNonInteractive},
@@ -3671,9 +3869,20 @@ bool LIXTEEN_WORKBENCH_HOST::BatchUpdateActiveSchematicComponentsJson(
         return false;
     }
 
+    auto edits=aUpdatesArray;
+    try
+    {
+        auto project=std::filesystem::path(m_managerFrame->Prj().GetProjectPath().wc_str());
+        if (!lixteen::wb::bound::PrepareUpdates(*this,m_managerFrame,project,edits)) return false;
+    }
+    catch (const std::exception& e)
+    {
+        lixteen::wb::ShowSequoiaNotice(m_managerFrame,"未更新工程",e.what());
+        return false;
+    }
     const nlohmann::json req = {
         {"commit_label", aCommitMsg.empty() ? std::string("Lixteen 批量更新原理图器件参数") : aCommitMsg},
-        {"updates", aUpdatesArray},
+        {"updates", edits},
     };
     std::string payload = "LIXTEEN_UPDATE_SCH_COMPONENTS:" + req.dump();
     m_managerFrame->Kiway().ExpressMail(FRAME_SCH, MAIL_LIXTEEN_RUN_CHECK,
@@ -3684,7 +3893,11 @@ bool LIXTEEN_WORKBENCH_HOST::BatchUpdateActiveSchematicComponentsJson(
     {
         if (aOutUpdatedCount)
         {
-            *aOutUpdatedCount = reply.value("updated_count", 0);
+            const int written=reply.value("updated_count", 0);
+            // Multiple physical units are one requested component. A partial
+            // update must never be reported as a successful replacement.
+            *aOutUpdatedCount = edits.size()==aUpdatesArray.size() ? written :
+                    (written==static_cast<int>(edits.size()) ? static_cast<int>(aUpdatesArray.size()) : -1);
         }
         SyncAllPlayerTitles();
         return true;
@@ -3725,6 +3938,12 @@ bool LIXTEEN_WORKBENCH_HOST::AutoEnrichActiveSchematicFromDatabase(int* aOutMatc
         const std::string pkg    = item.value("package_code", std::string());
         const std::string specs  = item.value("specs", std::string());
         const std::string partId = item.value("part_id", std::string());
+
+        using lixteen::library::ProjectBinding;
+        if (ProjectBinding::managed(fp) || ProjectBinding::managed(partId) || ProjectBinding::managed(libId) ||
+            (lixteen::library::stock::PassiveDrawing(libId) && fp.empty() && partId.empty() &&
+             mpn.empty() && lcsc.empty()))
+            continue;
 
         const auto* matched = db.MatchBestPart(ref.empty() ? libId : ref, value, fp, lcsc, mpn);
         if (!matched)

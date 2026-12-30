@@ -1113,6 +1113,45 @@ ACOMPONENTBODY6::ACOMPONENTBODY6( ALTIUM_BINARY_PARSER& aReader )
     body_opacity_3d = ALTIUM_PROPS_UTILS::ReadDouble( properties, wxT( "BODYOPACITY3D" ), 1. );
     body_projection = ALTIUM_PROPS_UTILS::ReadInt( properties, wxT( "BODYPROJECTION" ), 0 );
 
+    modelType = ALTIUM_PROPS_UTILS::ReadInt( properties, wxT( "MODEL.MODELTYPE" ), -1 );
+
+    // A native extrusion is not a reference to an external STEP file. Only
+    // ComponentBodies6 (plain XY doubles) is read here, not the alternate
+    // ShapeBasedComponentBodies6 arc record for the same body.
+    if( modelType == 0 && !modelIsEmbedded )
+    {
+        body_color_3d = ALTIUM_PROPS_UTILS::ReadInt( properties, wxT( "BODYCOLOR3D" ), 0x808080 );
+        standoff_height = ALTIUM_PROPS_UTILS::ReadKicadUnit( properties, wxT( "MODEL.EXTRUDED.MINZ" ),
+                                                             wxT( "0mil" ) );
+        overall_height = ALTIUM_PROPS_UTILS::ReadKicadUnit( properties, wxT( "MODEL.EXTRUDED.MAXZ" ),
+                                                             wxT( "0mil" ) );
+
+        if( aReader.GetRemainingSubrecordBytes() >= 4 )
+        {
+            const uint32_t count = aReader.Read<uint32_t>();
+
+            if( count >= 3 && count <= 4096
+                && aReader.GetRemainingSubrecordBytes() == count * 2 * sizeof( double ) )
+            {
+                for( uint32_t i = 0; i < count; ++i )
+                {
+                    double x = aReader.Read<double>();
+                    double y = aReader.Read<double>();
+
+                    if( !std::isfinite( x ) || !std::isfinite( y )
+                        || std::abs( x ) > 8.45e8 || std::abs( y ) > 8.45e8 )
+                    {
+                        outline.clear();
+                        break;
+                    }
+
+                    outline.emplace_back( ALTIUM_PROPS_UTILS::ConvertToKicadUnit( x ),
+                                          ALTIUM_PROPS_UTILS::ConvertToKicadUnit( -y ) );
+                }
+            }
+        }
+    }
+
     aReader.SkipSubrecord();
 
     if( aReader.HasParsingError() )

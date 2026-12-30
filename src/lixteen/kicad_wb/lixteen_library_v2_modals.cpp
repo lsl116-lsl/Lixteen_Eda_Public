@@ -14,6 +14,8 @@
 #include <json_common.h>
 #include <wx/dcbuffer.h>
 #include <wx/dialog.h>
+#include <wx/filedlg.h>
+#include "kicad_wb/lixteen_sequoia_confirm.h"
 #include <wx/dirdlg.h>
 #include <wx/graphics.h>
 #include <wx/sizer.h>
@@ -583,14 +585,20 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     auto&      db   = aHost->GetPartsDatabase();
 
     const std::string symPathStr = aReq.symbol_id.empty() ? std::string() : aHost->ResolveGlobalSymbolLibPath(aReq.symbol_id);
-    const std::filesystem::path symLibPath = symPathStr.empty() ? std::filesystem::path() : PathFromUtf8(symPathStr);
+    std::filesystem::path symLibPath = symPathStr.empty() ? std::filesystem::path() : PathFromUtf8(symPathStr);
     const std::string           symName    = StripLibPrefix(aReq.symbol_id);
-    const std::filesystem::path modPath    = ResolveModDiskPath(aHost, aReq.footprint_id);
+    std::filesystem::path modPath    = ResolveModDiskPath(aHost, aReq.footprint_id);
 
     const auto* fpRec   = aReq.footprint_id.empty() ? nullptr : db.FindFootprint(aReq.footprint_id);
     const auto* partRec = aReq.part_id.empty() ? nullptr : db.FindPart(aReq.part_id);
     std::filesystem::path model3dPath;
     if (fpRec && !fpRec->model_3d_path.empty()) model3dPath = fpRec->model_3d_path;
+    if (fpRec && !fpRec->disk_mod_path.empty()) modPath = fpRec->disk_mod_path;
+    if (const auto* s = db.FindSymbol(aReq.symbol_id); s && !s->disk_sym_lib_path.empty())
+        symLibPath = s->disk_sym_lib_path;
+    const std::string previewPath = lixteen::util::PathToUtf8(symLibPath);
+    const bool exact = partRec && fpRec && partRec->symbol_lib_id == aReq.symbol_id &&
+        (partRec->footprint_id == fpRec->footprint_id || partRec->footprint_id == fpRec->kicad_fpid);
 
     auto report = library::AuditLibraryFilesLrc(
         symLibPath, symName, modPath, aReq.category, model3dPath, aReq.source_kind);
@@ -665,7 +673,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         badge->ApplyTheme(dark);
         topRow->Add(badge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dlg.FromDIP(8));
 
-        std::string sumTxt = report.summary;
+        std::string sumTxt = report.passed && !report.warning_count ? "结构检查通过" : report.summary;
         if (report.dimensions.valid)
         {
             char dbuf[128]{};
@@ -688,8 +696,8 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     {
         auto* prevRow = new wxBoxSizer(wxHORIZONTAL);
         symCanvas = new PartSymbolPreviewCanvas(&dlg, 220, dark, false);
-        if (partRec) symCanvas->SetPartSymbol(partRec, 1, symPathStr);
-        else if (!aReq.symbol_id.empty()) symCanvas->SetSymbolById(aReq.symbol_id, symName, 1, symPathStr);
+        if (partRec) symCanvas->SetPartSymbol(partRec, 1, previewPath);
+        else if (!aReq.symbol_id.empty()) symCanvas->SetSymbolById(aReq.symbol_id, symName, 1, previewPath);
         prevRow->Add(symCanvas, 1, wxEXPAND | wxRIGHT, dlg.FromDIP(8));
 
         fpCanvas = new FootprintPreviewCanvas(&dlg, 220, dark, false);
@@ -770,6 +778,9 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     MacToolbarButton* onlineVerifyBtn = nullptr;
     MacToolbarButton* onlineSyncBtn   = nullptr;
     std::optional<library::LcscSearchItem> lastVerifiedHit;
+    auto state = exact && report.passed ? db.CheckLibraryPart(aReq.part_id) : library::LibraryReview{};
+    std::function<std::string(const library::LcscVerification&)> acceptMatch;
+    MacToolbarButton* signBtn = nullptr;
     if (partRec)
     {
         auto* netCard = new MacCardPanel(&dlg, 8);
@@ -779,7 +790,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         onlineStatusLbl = new wxStaticText(
             netCard, wxID_ANY,
             Wx(!partRec->lcsc_part.empty()
-                   ? ("立创联网核验：点击右侧「联网核验」实时比对 " + partRec->lcsc_part + " 的官方型号、品牌、封装与规格书")
+                   ? ("立创联网核验：点击右侧「联网核验」实时比对 " + partRec->lcsc_part + " 的编码、型号和封装")
                    : ("该器件暂无立创编号，点击「联网核验」可按型号 " + partRec->mpn + " 联网查证")),
             wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
         LixteenSetWindowFontRole(onlineStatusLbl, LIXTEEN_FONT_ROLE::BODY_SECONDARY);
@@ -812,7 +823,9 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
                 mutated = true;
                 onlineSyncBtn->Hide();
                 onlineStatusLbl->SetForegroundColour(pal.statusGreen);
-                onlineStatusLbl->SetLabel(Wx("✓ 已按立创官方数据同步型号、品牌、封装与规格书链接"));
+                if (signBtn) signBtn->Enable(false);
+                onlineVerifyBtn->Enable(false);
+                onlineStatusLbl->SetLabel(Wx("已同步数据，请重新打开核查以验证最新绑定"));
                 netCard->Layout();
             }
             else
@@ -825,6 +838,7 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
 
         onlineVerifyBtn = new MacToolbarButton(netCard, wxID_ANY, Wx("联网核验"),
                                                MacIconId::Refresh, MacButtonVariant::Capsule);
+        onlineVerifyBtn->SetName("OnlineLcscCheck");
         onlineVerifyBtn->SetMinHeightDip(24);
         onlineVerifyBtn->SetBackgroundColour(pal.surfaceBg);
         onlineVerifyBtn->ApplyTheme(dark);
@@ -841,6 +855,8 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
             }
             if (onlineWorker.joinable()) onlineWorker.join();
             onlineVerifyBtn->Enable(false);
+            const bool resumeSign = signBtn && signBtn->IsEnabled();
+            if (resumeSign) signBtn->Enable(false);
             onlineSyncBtn->Hide();
             onlineStatusLbl->SetForegroundColour(pal.accentSoftFg);
             onlineStatusLbl->SetLabel(Wx("正在联网查询立创官方目录: " + queryKey + "..."));
@@ -848,45 +864,32 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
 
             const library::PartRecord snap = *curPart;
             onlineWorker = std::thread([&dlg, alive, snap, queryCode, queryKey, pal, netCard,
-                                        onlineStatusLbl, onlineVerifyBtn, onlineSyncBtn, &lastVerifiedHit]() {
+                                        onlineStatusLbl, onlineVerifyBtn, onlineSyncBtn, &lastVerifiedHit,
+                                        signBtn, resumeSign, &acceptMatch]() {
                 std::string searchErr;
-                const auto hits = library::SearchLcscCatalog(queryKey, &searchErr);
                 std::optional<library::LcscSearchItem> matched;
-                if (!queryCode.empty())
+                std::optional<library::LcscVerification> receipt;
+                try
                 {
-                    const std::string wantUp = lixteen::util::ToUpperAscii(queryCode);
-                    for (const auto& h : hits)
+                    if (!queryCode.empty())
                     {
-                        if (lixteen::util::ToUpperAscii(h.lcsc_part) == wantUp)
-                        {
-                            matched = h;
-                            break;
-                        }
+                        receipt = library::LcscVerification::Lookup(queryCode);
+                        if (!receipt->item().lcsc_part.empty()) matched = receipt->item();
+                        else searchErr = "未取得该编码的立创官方记录，未变更审核状态";
+                    }
+                    else
+                    {
+                        const auto hits = library::SearchLcscCatalog(queryKey, &searchErr);
+                        if (!hits.empty()) matched = hits.front(); // Suggestion only, never a receipt.
                     }
                 }
-                else if (!hits.empty())
-                {
-                    matched = hits.front();
-                }
-
-                // Also cross-check authoritative detail endpoint for datasheet & stock
-                if (matched && !matched->lcsc_part.empty())
-                {
-                    int qStock = -1;
-                    double qPrice = 0.0;
-                    std::string qTiers, qDs, qImg, qErr;
-                    if (library::FetchLcscMarketQuote(matched->lcsc_part, qStock, qPrice, qTiers, qDs, qImg, &qErr))
-                    {
-                        if (qStock >= 0) matched->stock = qStock;
-                        if (qPrice > 0.0) matched->unit_price_cny = qPrice;
-                        if (!qDs.empty()) matched->datasheet_url = qDs;
-                    }
-                }
-
+                catch (...) { searchErr = "无法读取立创官方目录，请稍后重试"; }
                 if (alive->IsCancelled()) return;
-                PostToUiIfAlive(alive, &dlg, [snap, queryCode, matched, searchErr, pal, netCard,
-                                              onlineStatusLbl, onlineVerifyBtn, onlineSyncBtn, &lastVerifiedHit](wxDialog*) {
+                PostToUiIfAlive(alive, &dlg, [snap, queryCode, matched, receipt, searchErr, pal, netCard,
+                                              onlineStatusLbl, onlineVerifyBtn, onlineSyncBtn, &lastVerifiedHit,
+                                              signBtn, resumeSign, &acceptMatch](wxDialog*) {
                     onlineVerifyBtn->Enable(true);
+                    if (resumeSign) signBtn->Enable(true);
                     if (!matched)
                     {
                         lastVerifiedHit.reset();
@@ -900,54 +903,23 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
                     }
 
                     lastVerifiedHit = *matched;
-                    auto normCmp = [](std::string_view sv) {
-                        std::string out;
-                        for (unsigned char c : sv)
-                            if (std::isalnum(c)) out.push_back(static_cast<char>(std::tolower(c)));
-                        return out;
-                    };
-
-                    std::vector<std::string> diffs;
-                    const std::string locMpn = normCmp(snap.mpn);
-                    const std::string netMpn = normCmp(matched->mpn);
-                    if (!locMpn.empty() && !netMpn.empty() &&
-                        locMpn.find(netMpn) == std::string::npos && netMpn.find(locMpn) == std::string::npos)
+                    const bool same = receipt && library::LcscVerification::Matches(snap, *matched);
+                    std::string detail = matched->lcsc_part + " · " + matched->mpn + " · " + matched->package_raw;
+                    if (same)
                     {
-                        diffs.push_back("型号不符(本地:" + snap.mpn + " ≠ 立创:" + matched->mpn + ")");
-                    }
-                    const std::string locPkg = normCmp(library::NormalizeBomBasePackage(snap.package_code, true));
-                    const std::string netPkg = normCmp(library::NormalizeBomBasePackage(matched->package_raw, true));
-                    if (!locPkg.empty() && !netPkg.empty() &&
-                        locPkg.find(netPkg) == std::string::npos && netPkg.find(locPkg) == std::string::npos)
-                    {
-                        diffs.push_back("封装差异(本地:" + snap.package_code + " ≠ 立创:" + matched->package_raw + ")");
-                    }
-                    if (!matched->datasheet_url.empty() && snap.datasheet_url.empty())
-                    {
-                        diffs.push_back("可补全官方规格书PDF");
-                    }
-
-                    if (diffs.empty())
-                    {
-                        onlineStatusLbl->SetForegroundColour(pal.statusGreen);
-                        onlineStatusLbl->SetLabel(Wx("✓ 立创官方核验一致：" + matched->lcsc_part + " · " +
-                                                     matched->manufacturer + " · " + matched->mpn + " · " +
-                                                     matched->package_raw +
-                                                     (matched->stock >= 0 ? (" · 库存 " + std::to_string(matched->stock)) : "")));
-                        onlineSyncBtn->Hide();
+                        const auto issue = acceptMatch(*receipt);
+                        onlineStatusLbl->SetForegroundColour(issue.empty() ? pal.statusGreen : pal.statusAmber);
+                        onlineStatusLbl->SetLabel(Wx("立创三项匹配 · " + (issue.empty() ? detail : issue)));
                     }
                     else
                     {
-                        std::string msg = "⚠ 核验发现差异：";
-                        for (size_t i = 0; i < diffs.size(); ++i)
-                        {
-                            if (i > 0) msg += "；";
-                            msg += diffs[i];
-                        }
                         onlineStatusLbl->SetForegroundColour(pal.statusAmber);
-                        onlineStatusLbl->SetLabel(Wx(msg));
-                        onlineSyncBtn->Show();
+                        onlineStatusLbl->SetLabel(Wx(queryCode.empty() ? "缺少立创编码，仅供参考 · " + detail :
+                            "型号或封装缺失或不一致 · " + detail));
                     }
+                    onlineStatusLbl->SetToolTip(Wx("本地 " + snap.lcsc_part + " · " + snap.mpn + " · " +
+                                                   snap.package_code + "\n立创 " + detail));
+                    onlineSyncBtn->Show(!same || (snap.datasheet_url.empty() && !matched->datasheet_url.empty()));
                     netCard->Layout();
                 });
             });
@@ -960,11 +932,19 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     // Footer actions
     {
         auto* foot = new wxBoxSizer(wxHORIZONTAL);
-        auto* tipLbl = new wxStaticText(
-            &dlg, wxID_ANY,
-            Wx(report.error_count > 0
-                   ? "存在阻塞性 LRC 错误，已禁止签核。请先修正焊盘间距/封装绑定后再复核。"
-                   : "提示：点击右侧任意引脚行，上方符号与封装视图将同步高亮对应引脚与焊盘。"));
+        const int level = state.level;
+        const bool blocked = !report.passed || !exact || !state.problem.empty() || level == 0;
+        const std::string summary = !report.passed ? "L0 · 请先修复结构错误" :
+            !exact ? "请从绑定符号和封装的器件发起审核" :
+            !state.problem.empty() ? "L0 · " + state.problem :
+            level == 4 ? "L4 正式库  ·  首件已签核，变更后重新审核" :
+            level == 3 ? "L3 装配已核  ·  首件待验，仍在候选库" :
+            level == 2 ? (state.history.find("免人工 L2 · ") != std::string::npos
+                ? "立创三项匹配  ·  已免人工 L2，待装配复核" : "L2 图纸已核  ·  请提交装配测量记录") :
+                         "L1 结构通过  ·  仅 L4 可进入正式库";
+        auto* tipLbl = new wxStaticText(&dlg, wxID_ANY, Wx(summary),
+                                         wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+        tipLbl->SetToolTip(Wx(summary + "\n" + state.history + state.fingerprint));
         LixteenSetWindowFontRole(tipLbl, LIXTEEN_FONT_ROLE::CAPTION);
         tipLbl->SetBackgroundColour(pal.chromeBg);
         tipLbl->SetForegroundColour(report.error_count > 0 ? pal.statusRed : pal.textSecondary);
@@ -977,26 +957,95 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
         closeBtn->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { dlg.EndModal(wxID_CANCEL); });
         foot->Add(closeBtn, 0, wxRIGHT, dlg.FromDIP(6));
 
-        const bool blockSignOff = (report.error_count > 0);
-        auto* signBtn = new MacToolbarButton(
-            &dlg, wxID_OK,
-            Wx(blockSignOff ? "存在 LRC 错误，不可签核" : "标记已校验 ✓"),
-            blockSignOff ? MacIconId::None : MacIconId::Save,
-            blockSignOff ? MacButtonVariant::TintedAccent : MacButtonVariant::PrimaryAccent);
-        signBtn->SetMinHeightDip(28);
-        if (blockSignOff)
+        if (level >= 2)
         {
-            signBtn->SetSemanticTint(MacSemanticTint::Red);
-            signBtn->Enable(false);
+            auto* withdraw = new MacToolbarButton(&dlg, wxID_ANY, Wx("退回复核"),
+                                                  MacIconId::None, MacButtonVariant::DangerSoft);
+            withdraw->SetMinHeightDip(28);
+            withdraw->SetBackgroundColour(pal.chromeBg);
+            withdraw->ApplyTheme(dark);
+            withdraw->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+                std::string reason;
+                if (!ShowSequoiaTextPrompt(&dlg, "退回复核", "请输入操作人及原因。此操作会撤销本器件当前认证。",
+                                            {}, reason, "撤销认证")) return;
+                if (!db.WithdrawLibraryPart(aReq.part_id, reason))
+                    return ShowSequoiaNotice(&dlg, "未撤销", "请填写退回原因并检查数据库。");
+                mutated = true;
+                dlg.EndModal(wxID_OK);
+            });
+            foot->Add(withdraw, 0, wxRIGHT, dlg.FromDIP(6));
         }
+        const std::string title = blocked ? "暂不可签核" : level == 4 ? "已完成 L4" :
+            level == 1 ? "L2 核对图纸" : level == 2 ? "L3 复核装配" : "L4 首件签核";
+        signBtn = new MacToolbarButton(&dlg, wxID_OK, Wx(title), MacIconId::Save,
+                                              MacButtonVariant::PrimaryAccent);
+        signBtn->SetMinHeightDip(28);
+        signBtn->Enable(!blocked && level < 4);
         signBtn->SetBackgroundColour(pal.chromeBg);
         signBtn->ApplyTheme(dark);
-        signBtn->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
-            if (report.error_count > 0) return;
-            const std::string note = report.summary.empty() ? "人工核查签核通过" : report.summary;
-            if (!aReq.part_id.empty()) (void)db.SetPartVerifyStatus(aReq.part_id, "verified", note);
-            if (!aReq.symbol_id.empty()) (void)db.SetSymbolVerifyStatus(aReq.symbol_id, "verified", note);
-            if (!aReq.footprint_id.empty()) (void)db.SetFootprintVerifyStatus(aReq.footprint_id, "verified", note);
+        acceptMatch = [&, tipLbl, blocked](const library::LcscVerification& receipt) -> std::string {
+            if (blocked || state.level != 1) return {};
+            auto saved = db.AcceptLcscMatch(aReq.part_id, state, receipt);
+            if (!saved.problem.empty() || saved.level != 2)
+                return saved.problem.empty() ? "未保存匹配记录，请重新核查" : saved.problem;
+            state = std::move(saved);
+            mutated = true;
+            tipLbl->SetLabel(Wx("立创三项匹配  ·  已免人工 L2，待装配复核"));
+            tipLbl->SetToolTip(Wx(state.history + state.fingerprint));
+            signBtn->SetLabel(Wx("L3 复核装配"));
+            dlg.Layout();
+            return {};
+        };
+        signBtn->Bind(wxEVT_BUTTON, [&, blocked](wxCommandEvent&) {
+            const int level = state.level;
+            const auto title = SafeUtf8(signBtn->GetLabel());
+            if (blocked || level == 4) return;
+            library::LibraryEvidence entry;
+            entry.target = level + 1;
+            entry.previous = state.event;
+            entry.fingerprint = state.fingerprint;
+            wxFileDialog picker(&dlg, Wx(level == 1 ? "原厂规格书" : level == 2 ?
+                                "装配测量记录" : "首件实测记录"), {}, {},
+                                level == 1 ? "PDF (*.pdf)|*.pdf" :
+                                "PDF / CSV / JSON / PNG / JPEG|*.pdf;*.csv;*.json;*.png;*.jpg;*.jpeg",
+                                wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+            if (picker.ShowModal() != wxID_OK) return;
+            entry.document = std::filesystem::path(picker.GetPath().ToStdWstring());
+            const auto prompt = [&](const std::string& question, std::string& output) {
+                return ShowSequoiaTextPrompt(&dlg, title, question, {}, output) && !output.empty();
+            };
+            if (!prompt("审核人", entry.reviewer) ||
+                !prompt(level == 1 ? "原厂型号、图纸版本及页码" : level == 2 ? "装配记录编号与版本" :
+                        "实物料号、批次与样板编号", entry.reference)) return;
+            if (level < 3)
+            {
+                std::string raw;
+                if (!prompt(level == 1 ? "按图输入脚数、节距和设计孔径，空格分隔，单位 mm，贴片孔径填 0" :
+                            "输入板面以上的装配高度，单位 mm", raw)) return;
+                std::istringstream numbers(raw);
+                if (level == 1) numbers >> entry.pins >> entry.pitch >> entry.drill;
+                else numbers >> entry.height;
+                std::string extra;
+                if (!numbers || (numbers >> extra))
+                    return ShowSequoiaNotice(&dlg, title, "数值格式不正确，未提交。");
+            }
+            if (!prompt("请记录逐项实测结果、公差依据及差异处理", entry.findings)) return;
+            SequoiaActionDialogSpec spec;
+            spec.title = title;
+            spec.message = aReq.part_id + " · " + entry.reference + "\n" +
+                (level == 1 ? "确认图纸方向、逐脚映射、节距、孔径和公差均符合要求。" :
+                 level == 2 ? "确认模型就位、引脚对齐、装配高度和配合净空均符合要求。" :
+                              "确认该实物首件已完成焊接、安装配合和逐脚通断实测，结果全部合格。");
+            spec.checkbox_label = "以上检查已逐项完成，凭证与当前版本一致";
+            spec.primary_label = level == 3 ? "批准进入正式库" : "提交本级审核";
+            const auto answer = ShowSequoiaActionDialog(&dlg, spec);
+            if (answer.action != SequoiaDialogAction::Primary || !answer.checkbox_checked) return;
+            entry.confirmed = true;
+            if (level == 1) entry.orientation = entry.tolerances = true;
+            if (level == 2) entry.seating = entry.clearance = true;
+            if (level == 3) entry.solder = entry.mating = entry.continuity = true;
+            const auto result = db.CheckLibraryPart(aReq.part_id, &entry);
+            if (!result.problem.empty()) ShowSequoiaNotice(&dlg, "未通过审核", result.problem);
             mutated = true;
             dlg.EndModal(wxID_OK);
         });
@@ -1006,8 +1055,11 @@ bool ShowLrcVerifyAndSignOffModal(wxWindow*                    aParent,
     }
 
     dlg.SetSizer(root);
+    SyncWindowSubtreeExplorerTheme(&dlg, dark);
+    LixteenApplyUiFontToWindowTree(&dlg);
     FitAndClampDialogToDisplay(&dlg, wxSize(980, 720), wxSize(800, 580));
     dlg.ShowModal();
+    alive->RequestClose();
     return mutated;
 }
 

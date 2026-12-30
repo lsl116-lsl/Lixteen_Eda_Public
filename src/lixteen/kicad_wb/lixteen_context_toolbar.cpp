@@ -518,7 +518,7 @@ LIXTEEN_CONTEXT_TOOLBAR::LIXTEEN_CONTEXT_TOOLBAR(wxWindow* aParent, LIXTEEN_WORK
     m_schPartsDbBtn->SetMinHeightDip(26);
     m_schPartsDbBtn->SetSemanticTint(MacSemanticTint::Violet);
     m_schPartsDbBtn->SetSplitDropdown(true);
-    m_schPartsDbBtn->SetToolTip(wxString::FromUTF8("器件选型与 BOM 库 (Ctrl+Shift+L)"));
+    m_schPartsDbBtn->SetToolTip(wxString::FromUTF8("器件库与物料清单 (Ctrl+Shift+L)"));
     m_schPartsDbBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&)
     {
         if (m_host)
@@ -2121,7 +2121,7 @@ void LIXTEEN_CONTEXT_TOOLBAR::showSchematicLibraryMenu(MacToolbarButton* aAnchor
 
     std::vector<LixteenMenuEntry> items;
     items.push_back(MakeHeader("原理图器件与符号库", MacSemanticTint::Violet));
-    items.push_back(MakeAction("打开统一元器件选型数据库...", [h = m_host]() { h->OpenPartsDatabaseDialog("parts"); },
+    items.push_back(MakeAction("打开器件库...", [h = m_host]() { h->OpenPartsDatabaseDialog("parts"); },
                                MacIconId::PartsDb, MacSemanticTint::Violet, "Ctrl+Shift+L"));
     items.push_back(MakeAction("器件参数与 BOM 物料批量修改...", [h = m_host]() { h->OpenPartsDatabaseDialog("params"); },
                                MacIconId::Properties, MacSemanticTint::Teal, "Ctrl+Shift+B"));
@@ -2800,7 +2800,7 @@ void LIXTEEN_CONTEXT_TOOLBAR::buildGlobalSettingsEntries(std::vector<lixteen::wb
 
     aOut.push_back(MakeSep());
     aOut.push_back(MakeHeader("库与路径", MacSemanticTint::Blue));
-    aOut.push_back(MakeAction("器件选型库...", [h = hostPtr]() { h->OpenPartsDatabaseDialog("parts"); },
+    aOut.push_back(MakeAction("器件库...", [h = hostPtr]() { h->OpenPartsDatabaseDialog("parts"); },
                               MacIconId::PartsDb, MacSemanticTint::Violet, "Ctrl+Shift+L"));
     aOut.push_back(MakeAction("符号库管理...", [h = hostPtr]() { h->RunSuiteManagerAction("common.SuiteControl.showSymbolLibTable"); },
                               MacIconId::PartsDb, MacSemanticTint::Blue));

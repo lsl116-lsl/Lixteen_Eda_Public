@@ -102,6 +102,6 @@ bool ConvertEasyEdaSymbolToKiCadEntry(const nlohmann::json&       resultObj,
 bool IsStandardSmallPassiveFootprint(std::string_view category,
                                      const StandardizedFootprintName& stdFp);
 
-std::vector<TabularPinRow> ExtractEasyEdaSymbolPins(const nlohmann::json& dataStr);
+std::vector<TabularPinRow> ExtractEasyEdaSymbolPins(const nlohmann::json& dataStr, bool& invalidPinCode);
 
 }  // namespace lixteen::library::lcsc_detail

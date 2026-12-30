@@ -482,20 +482,24 @@ LIXTEEN_QUICK_PART_SWAP_DIALOG::LIXTEEN_QUICK_PART_SWAP_DIALOG(
         quickSyncRow->Add(rematchBtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
         auto* hdBtn = new MacToolbarButton(
-            m_fieldsCard, wxID_ANY, wxString::FromUTF8("标准 ⇄ 高密 (_HD)"),
+            m_fieldsCard, wxID_ANY, wxString::FromUTF8("迁移到标准封装"),
             MacIconId::PcbBoard, MacButtonVariant::Capsule);
         hdBtn->SetMinHeightDip(26);
-        hdBtn->SetToolTip(wxString::FromUTF8("在当前封装的标准 (N) 与高密度 (_HD) 变体间切换，BOM 导出将自动合并同值同耐压器件"));
+        hdBtn->SetToolTip(wxString::FromUTF8("仅迁移可精确匹配的旧版内置封装，手工封装保持原值"));
         hdBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             if (!m_fpCtrl) return;
             const std::string cur = Utf8(m_fpCtrl->GetValue());
             if (cur.empty()) return;
-            const std::string curTier = library::ExtractFootprintDensityTier(cur);
-            const std::string newTier = (curTier == "HD") ? "N" : "HD";
-            const std::string nextFp  = library::ApplyFootprintDensitySuffix(cur, newTier);
-            m_fpCtrl->ChangeValue(Wx(nextFp));
+            if (!m_host) return;
+            const auto target = m_host->GetPartsDatabase().FindDensityVariant(cur, "N");
+            if (!target)
+            {
+                if (m_statusLbl) m_statusLbl->SetLabel(Wx("未匹配到旧版内置封装，保留原值"));
+                return;
+            }
+            m_fpCtrl->ChangeValue(Wx(target->kicad_fpid));
             if (m_statusLbl)
-                m_statusLbl->SetLabel(Wx("✓ 已切换封装密度: " + nextFp + "（BOM 将与同规格标准件合并）"));
+                m_statusLbl->SetLabel(Wx("待应用 " + target->kicad_fpid + "，同步 PCB 后请复查焊盘和 DRC"));
             syncFiltersFromCurrentFields(true);
             refreshCandidates();
         });

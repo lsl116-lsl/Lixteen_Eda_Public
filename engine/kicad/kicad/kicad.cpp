@@ -48,6 +48,7 @@
 #include <kiway.h>
 #include <macros.h>
 #include <paths.h>
+#include <lixteen/workbench/user_cache_home.h>
 #include <richio.h>
 #include <settings/settings_manager.h>
 #include <settings/kicad_settings.h>
@@ -184,8 +185,10 @@ void ConfigureStandaloneEnvironmentFallback()
 
     if( !wxGetEnv( wxS( "KICAD_CACHE_HOME" ), nullptr ) && !localAppWx.IsEmpty() )
     {
-        const std::filesystem::path cacheDir =
-                std::filesystem::path( localAppWx.wc_str() ) / L"LixteenEDA" / L"cache";
+        wxString configHome;
+        (void) wxGetEnv( wxS( "KICAD_CONFIG_HOME" ), &configHome );
+        const auto cacheDir = lixteen::workbench::UserCacheHome(
+                std::filesystem::path( configHome.wc_str() ), std::filesystem::path( localAppWx.wc_str() ) );
         wxSetEnv( wxS( "KICAD_CACHE_HOME" ), wxString( cacheDir.wstring() ) );
     }
 

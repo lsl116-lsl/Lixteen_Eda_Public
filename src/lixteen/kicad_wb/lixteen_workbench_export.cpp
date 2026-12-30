@@ -1,3 +1,4 @@
+#include "lixteen/library/project_binding.h"
 #include "kicad_wb/lixteen_workbench_host_internal.h"
 #include "kicad_wb/lixteen_pdf_export_dialog.h"
 #include "kicad_wb/lixteen_sequoia_confirm.h"
@@ -36,6 +37,8 @@ void AppendFabComponentsFromJsonArray(const nlohmann::json& aArr,
         item.ref              = c.value("ref", std::string());
         item.value            = c.value("value", std::string());
         item.footprint        = c.value("footprint", std::string());
+        item.part_id          = c.value("part_id", std::string());
+        item.symbol_id        = c.value("lib_id", std::string());
         item.lcsc_part        = c.value("lcsc_part", std::string());
         item.mpn              = c.value("mpn", std::string());
         item.manufacturer     = c.value("manufacturer", std::string());
@@ -84,6 +87,15 @@ void MergeSchematicBomAttrsIntoFabComponents(
         const auto&       s      = itSch->second;
         const std::string schVal = s.value("value", std::string());
         const std::string schFp  = s.value("footprint", std::string());
+        using lixteen::library::ProjectBinding;
+        if (ProjectBinding::managed(comp.footprint) || ProjectBinding::managed(schFp) ||
+            ProjectBinding::managed(s.value("part_id",std::string())))
+        {
+            comp.binding_mismatch = comp.footprint != schFp || comp.value != schVal ||
+                (ProjectBinding::managed(comp.part_id) && comp.part_id != s.value("part_id",std::string()));
+            comp.part_id = s.value("part_id",std::string());
+            comp.symbol_id = s.value("lib_id",std::string());
+        }
         const bool valChangedOnSch = !schVal.empty() &&
             lixteen::library::NormalizeComponentValueToken(schVal) !=
                 lixteen::library::NormalizeComponentValueToken(comp.value);
@@ -269,6 +281,12 @@ bool LIXTEEN_WORKBENCH_HOST::ExportManufacturingPackage(
     auto& partsDb = GetPartsDatabase();
     lixteen::library::PartsDatabase::SetGlobalActiveInstance(&partsDb);
 
+    try
+    {
+        const auto root = std::filesystem::path(m_managerFrame->Prj().GetProjectPath().wc_str());
+        lixteen::library::ProjectBinding::ResolveBom(root, comps, &GetPartsDatabase());
+    }
+    catch (const std::exception& e) { aOutError = e.what(); return false; }
     lixteen::fab::FabBomEnrichReport enrichReport;
     (void)lixteen::fab::EnrichBomInputsFromDatabase(comps, partsDb, false, &enrichReport);
 
@@ -1098,6 +1116,12 @@ bool LIXTEEN_WORKBENCH_HOST::ExportStandaloneBomCsv(const std::filesystem::path&
         return false;
     }
 
+    try
+    {
+        const auto root = std::filesystem::path(m_managerFrame->Prj().GetProjectPath().wc_str());
+        lixteen::library::ProjectBinding::ResolveBom(root, comps, &GetPartsDatabase());
+    }
+    catch (const std::exception& e) { aOutError = e.what(); return false; }
     lixteen::fab::FabBomEnrichReport report;
     (void)lixteen::fab::EnrichBomInputsFromDatabase(comps, GetPartsDatabase(), false, &report);
     if (!report.sku_mismatch_warnings.empty())
@@ -1190,6 +1214,12 @@ bool LIXTEEN_WORKBENCH_HOST::ExportStandaloneCplCsv(const std::filesystem::path&
         std::vector<lixteen::fab::FabComponentInput> expected;
         AppendFabComponentsFromJsonArray(schArr, expected);
         MergeSchematicBomAttrsIntoFabComponents(schArr, comps);
+        try
+        {
+            const auto root = std::filesystem::path(m_managerFrame->Prj().GetProjectPath().wc_str());
+            lixteen::library::ProjectBinding::ResolveBom(root, comps, &GetPartsDatabase());
+        }
+        catch (const std::exception& e) { aOutError = e.what(); return false; }
         const auto bom = lixteen::fab::BuildNormalizedBomRows(comps, profile, true);
         const auto check = lixteen::fab::CheckAssembly(expected, comps, bom, false, true);
         if (!check.verified)

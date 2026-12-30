@@ -1,4 +1,10 @@
 #include "lixteen/library/library_quality_auditor.h"
+#include "library/stock_part_binding.h"
+#include "library/parts_database_internal.h"
+#include "lixteen/library/stock_single_header.h"
+#include "lixteen/library/naming_standard.h"
+#include "lixteen/library/stock_envelopes.h"
+#include "step_geometry.h"
 #include "lixteen/agent/sch_synthesis.h"
 #include "lixteen/util/fs.h"
 
@@ -118,6 +124,7 @@ struct ParsedSymPin
 struct ParsedModPad
 {
     std::string number;
+    bool        rectangular = false;
     bool        is_npth  = false;
     bool        is_tht   = false;
     bool        has_f_cu = true;
@@ -127,6 +134,8 @@ struct ParsedModPad
     double      w_mm     = 0.0;
     double      h_mm     = 0.0;
     double      drill_mm = 0.0;
+    double      drill_y_mm = 0.0;
+    double      angle_deg = 0.0;
 };
 
 struct SilkSeg
@@ -239,6 +248,7 @@ void ParseFootprintMod(std::string_view           modText,
 
         ParsedModPad p;
         p.number  = Trim(ExtractQuotedAfter(padBlk, "(pad "));
+        p.rectangular = padBlk.find(" thru_hole rect ") != std::string_view::npos;
         p.is_npth = (padBlk.find(" np_thru_hole ") != std::string_view::npos);
         p.is_tht  = (padBlk.find(" thru_hole ") != std::string_view::npos) || p.is_npth;
         if (const std::size_t lp = padBlk.find("(layers "); lp != std::string_view::npos)
@@ -270,7 +280,11 @@ void ParseFootprintMod(std::string_view           modText,
             std::string tok;
             if (diss >> tok)
             {
-                if (tok == "oval") diss >> p.drill_mm;
+                if (tok == "oval")
+                {
+                    diss >> p.drill_mm >> p.drill_y_mm;
+                    p.angle_deg = rotDeg;
+                }
                 else p.drill_mm = std::atof(tok.c_str());
             }
         }
@@ -406,9 +420,41 @@ bool SegmentIntersectsRect(const SilkSeg& s, double rx0, double ry0, double rx1,
     return false;
 }
 
+// On a short right-angle connector the housing can project far beyond the
+// pads. Require independent evidence from both assembly layers, in PCB XY.
+bool MatchesOverhangingBody(std::string_view mod, double minX, double maxX, double minY, double maxY)
+{
+    bool fabrication = false, courtyard = false;
+    std::size_t pos = 0;
+    while ((pos = mod.find("(fp_rect ",pos)) != std::string_view::npos)
+    {
+        std::string_view block;
+        std::size_t end = 0;
+        if (!ExtractSubExpr(mod,pos,block,end)) return false;
+        pos = end;
+        double x0, y0, x1, y1;
+        if (!ParseNumsAfter(block,"(start ",x0,y0) || !ParseNumsAfter(block,"(end ",x1,y1))
+            continue;
+        if (x1 < x0) std::swap(x0,x1);
+        if (y1 < y0) std::swap(y0,y1);
+        if (block.find("(layer \"F.CrtYd\")") != std::string_view::npos)
+            courtyard |= x0 <= minX && x1 >= maxX && y0 <= minY && y1 >= maxY;
+        if (block.find("(layer \"F.Fab\")") != std::string_view::npos &&
+            x0 >= minX-.05 && x1 <= maxX+.05 && y0 >= minY-.05 && y1 <= maxY+.05)
+        {
+            // Three edges coincide. The fourth edge ends where the leads exit.
+            const int sides = (std::abs(x0-minX) <= .05) + (std::abs(x1-maxX) <= .05)
+                            + (std::abs(y0-minY) <= .05) + (std::abs(y1-maxY) <= .05);
+            fabrication |= sides >= 3 && (x1-x0)*(y1-y0) >= .5*(maxX-minX)*(maxY-minY);
+        }
+    }
+    return fabrication && courtyard;
+}
+
 }  // namespace
 
-bool Measure3dModelBoundsMm(const std::filesystem::path& model_path,
+static bool MeasureGeometry(const std::filesystem::path& model_path,
+                            StepGeometry* geometry,
                             double&                      out_min_x_mm,
                             double&                      out_max_x_mm,
                             double&                      out_min_y_mm,
@@ -456,9 +502,42 @@ bool Measure3dModelBoundsMm(const std::filesystem::path& model_path,
     {
         // KiCad VRML2 uses 1 unit = 2.54 mm (0.1 inch)
         std::string line;
+        // Built-in procedural models use axis-aligned Box primitives
+        // inside independent Transforms. Never treat arbitrary VRML as this subset.
+        bool stockBox = false;
+        bool translated = false;
+        double tx = 0, ty = 0, tz = 0;
         bool inPoint = false;
         while (std::getline(ifs, line))
         {
+            if (line.starts_with("# Lixteen EDA Procedural 3D Model: ") ||
+                line.starts_with("# Lixteen EDA IPC-7351 Parametric 3D Model: ") ||
+                line.starts_with("# Lixteen EDA Stock assembly envelope: "))
+                stockBox = true;
+            if (stockBox)
+            {
+                if (line.starts_with("  translation "))
+                {
+                    std::istringstream pos(line.substr(14));
+                    if (!(pos >> tx >> ty >> tz)) return false;
+                    translated = true;
+                }
+                else if (line.find("geometry Box { size ") != std::string::npos)
+                {
+                    std::istringstream size(line.substr(line.find("size ") + 5));
+                    double w, h, d;
+                    if (!translated || !(size >> w >> h >> d) || w <= 0 || h <= 0 || d <= 0) return false;
+                    translated = false;
+                    for (double x : {tx - w / 2, tx + w / 2})
+                        for (double y : {ty - h / 2, ty + h / 2})
+                            for (double z : {tz - d / 2, tz + d / 2})
+                            {
+                                pushPt(x * 2.54, y * 2.54, z * 2.54);
+                                if (geometry) geometry->vertices.push_back({x * 2.54, y * 2.54, z * 2.54});
+                            }
+                }
+                // Some stock cans mix box terminals with an IndexedFaceSet.
+            }
             if (!inPoint)
             {
                 const std::size_t pp = line.find("point");
@@ -489,58 +568,14 @@ bool Measure3dModelBoundsMm(const std::filesystem::path& model_path,
     }
     else if (ext == ".step" || ext == ".stp")
     {
-        // STEP AP214/AP242: detect length unit scale (mm default, unprefixed metre -> 1000x, inch -> 25.4x)
-        // and parse multi-line CARTESIAN_POINT('label', (x, y, z)) after closing quote safely.
-        const std::string stepText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        double unitScaleMm = 1.0;
-        const std::string stepUpper = [&]() {
-            std::string u;
-            u.reserve(std::min<std::size_t>(stepText.size(), 65536));
-            const std::size_t probeLen = std::min<std::size_t>(stepText.size(), 65536);
-            for (std::size_t k = 0; k < probeLen; ++k)
-                u.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(stepText[k]))));
-            return u;
-        }();
-        if (stepUpper.find("LENGTH_UNIT") != std::string::npos || stepUpper.find("SI_UNIT") != std::string::npos)
-        {
-            if (stepUpper.find(".MILLI.") == std::string::npos)
-            {
-                if (stepUpper.find("CONVERSION_BASED_UNIT") != std::string::npos &&
-                    stepUpper.find("INCH") != std::string::npos)
-                {
-                    unitScaleMm = 25.4;
-                }
-                else if (stepUpper.find("SI_UNIT") != std::string::npos &&
-                         stepUpper.find(".METRE.") != std::string::npos)
-                {
-                    unitScaleMm = 1000.0;
-                }
-            }
-        }
-
-        std::size_t cp = 0;
-        while ((cp = stepText.find("CARTESIAN_POINT", cp)) != std::string::npos)
-        {
-            const std::size_t p1 = stepText.find('(', cp + 15);
-            if (p1 == std::string::npos) break;
-            std::size_t scanFrom = p1 + 1;
-            const std::size_t q1 = stepText.find('\'', scanFrom);
-            if (q1 != std::string::npos && q1 - scanFrom < 24)
-            {
-                const std::size_t q2 = stepText.find('\'', q1 + 1);
-                if (q2 != std::string::npos) scanFrom = q2 + 1;
-            }
-            const std::size_t p2 = stepText.find('(', scanFrom);
-            if (p2 == std::string::npos) { cp = p1 + 1; continue; }
-            const std::size_t p3 = stepText.find(')', p2 + 1);
-            if (p3 == std::string::npos) break;
-            std::string coords = stepText.substr(p2 + 1, p3 - p2 - 1);
-            std::replace(coords.begin(), coords.end(), ',', ' ');
-            std::istringstream ls(coords);
-            double x = 0, y = 0, z = 0;
-            if (ls >> x >> y >> z) pushPt(x * unitScaleMm, y * unitScaleMm, z * unitScaleMm);
-            cp = p3 + 1;
-        }
+        // STEP contains construction/reference points outside the solid and coordinates
+        // local to subassemblies. Only the transferred shape defines its true bounds.
+        const std::string bytes{std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>()};
+        StepGeometry tmp;
+        auto& actual = geometry ? *geometry : tmp;
+        if (!ReadStepGeometry(bytes, actual)) return false;
+        pushPt(actual.low[0], actual.low[1], actual.low[2]);
+        pushPt(actual.high[0], actual.high[1], actual.high[2]);
     }
 
     if (!hasAny) return false;
@@ -550,12 +585,32 @@ bool Measure3dModelBoundsMm(const std::filesystem::path& model_path,
     return true;
 }
 
+bool Measure3dModelBoundsMm(const std::filesystem::path& path, double& x0, double& x1, double& y0,
+                            double& y1, double& z0, double& z1)
+{
+    return MeasureGeometry(path, nullptr, x0, x1, y0, y1, z0, z1);
+}
+
+static LibraryAuditReport FinishAudit(LibraryAuditReport rep);
+
 LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr,
                                        std::string_view             footprint_mod_text,
                                        std::string_view             footprint_name_hint,
                                        std::string_view             category_hint,
                                        const std::filesystem::path& model_3d_path,
                                        std::string_view             source_kind_hint)
+{
+    return AuditBoundLibraryItemLrc(symbol_sexpr, footprint_mod_text, footprint_name_hint, category_hint,
+                                     model_3d_path, source_kind_hint, {});
+}
+
+LibraryAuditReport AuditBoundLibraryItemLrc(std::string_view             symbol_sexpr,
+                                       std::string_view             footprint_mod_text,
+                                       std::string_view             footprint_name_hint,
+                                       std::string_view             category_hint,
+                                       const std::filesystem::path& model_3d_path,
+                                       std::string_view             source_kind_hint,
+                                       std::string_view             bound_model_uri)
 {
     LibraryAuditReport rep;
 
@@ -582,6 +637,106 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
     {
         if (fpName.empty()) fpName = ExtractQuotedAfter(footprint_mod_text, "(footprint ");
         ParseFootprintMod(footprint_mod_text, modPads, silkSegs, hasAsymSilk, modelTx);
+    }
+
+    // Stock single rows have a fixed orientation. Equal number sets alone
+    // cannot detect an inverted row, an off-centre hole, or a swapped model.
+    if (source_kind_hint == "builtin" && !footprint_mod_text.empty())
+    {
+        const auto symbol = ExtractQuotedAfter(symbol_sexpr, "(symbol ");
+        const auto stem = ExtractQuotedAfter(footprint_mod_text, "(footprint ");
+        for (const auto& row : stock::SingleHeaders())
+        {
+            if (symbol != row.symbol && fpName != row.stem && stem != row.stem) continue;
+            if (stem != row.stem || (!fpName.empty() && fpName != row.stem && fpName != row.fpid &&
+                                      fpName != row.templateId) ||
+                (symbol == row.symbol && ExtractQuotedAfter(symbol_sexpr, "(property \"Footprint\" ") != row.fpid))
+                addIssue("HEADER_FPID", LrcSeverity::Error, "单排默认封装引用不一致", row.fpid);
+            if (modPads.size() != row.pins || (!symbol_sexpr.empty() && symPins.size() != row.pins))
+                addIssue("HEADER_COUNT", LrcSeverity::Error, "单排引脚或焊盘总数不符", row.stem);
+            for (int i = 1; i <= row.pins; ++i)
+            {
+                const auto id = std::to_string(i);
+                const double y = (i - (row.pins + 1) * 0.5) * row.pitch;
+                const auto same = [&](const auto& p) { return p.number == id; };
+                const auto pad = std::find_if(modPads.begin(), modPads.end(), same);
+                if (pad == modPads.end() || !pad->is_tht || pad->is_npth || pad->rectangular != (i == 1) ||
+                    std::abs(pad->x_mm) > 0.001 || std::abs(pad->y_mm - y) > 0.001 ||
+                    std::abs(pad->drill_mm - row.drill) > 0.001 || std::abs(pad->w_mm - row.land) > 0.001 ||
+                    std::abs(pad->h_mm - row.land) > 0.001)
+                    addIssue("HEADER_PAD_GEOMETRY", LrcSeverity::Error, "单排焊盘编号、位置或孔径不符", id);
+                if (symbol == row.symbol)
+                {
+                    const auto pin = std::find_if(symPins.begin(), symPins.end(), same);
+                    if (pin == symPins.end() || pin->electrical_type != "passive" || std::abs(pin->y_mm + y) > 0.001)
+                        addIssue("HEADER_PIN_ORDER", LrcSeverity::Error, "单排引脚位置或电气类型不符", id);
+                }
+            }
+            const auto uri = bound_model_uri.empty()
+                ? "$" "{KICAD10_3DMODEL_DIR}/" + Model3dShapesDirForFpLib(kLxFpConn) + "/" + row.stem + ".wrl"
+                : std::string(bound_model_uri);
+            // The four qualified horizontal STEP pin strips rotate onto the vertical stock grid.
+            // Do not relax the zero-transform check for generic templates or arbitrary files.
+            double dy = 0, rz = 0;
+            if (!bound_model_uri.empty())
+            {
+                const auto matches = [&](std::string_view code) {
+                    return bound_model_uri.starts_with("$" "{KICAD10_3DMODEL_DIR}/LX_3D_LCSC.3dshapes/" +
+                                                       std::string(code) + "/") &&
+                           bound_model_uri.ends_with("/body.step");
+                };
+                if ((modPads.size()==2 && matches("C492401")) ||
+                    (modPads.size()==4 && matches("C492403")) ||
+                    (modPads.size()==6 && matches("C492405")) ||
+                    (modPads.size()==8 && matches("C492407")))
+                {
+                    rz=90;
+                    if (modPads.size()==4) dy=3.81;
+                    if (modPads.size()==8) dy=7.62;
+                }
+            }
+            if (!modelTx.found || ExtractQuotedAfter(footprint_mod_text, "(model ") != uri ||
+                footprint_mod_text.find("(model ") != footprint_mod_text.rfind("(model ") ||
+                modelTx.off_x || std::abs(modelTx.off_y-dy)>1e-6 || modelTx.off_z || modelTx.rot_x || modelTx.rot_y || modelTx.rot_z!=rz ||
+                modelTx.scl_x != 1 || modelTx.scl_y != 1 || modelTx.scl_z != 1)
+                addIssue("HEADER_MODEL_LINK", LrcSeverity::Error, "单排模型路径或变换不符", uri);
+            break;
+        }
+    }
+
+    if (source_kind_hint == "builtin" && footprint_name_hint == "MOD_ESP32-S3-WROOM-1_18x25.5")
+    {
+        const auto match = [&](int pin, double x, double y, double w, double h) {
+            if (std::count_if(modPads.begin(), modPads.end(), [&](const auto& p) {
+                return !p.is_tht && !p.is_npth && p.number==std::to_string(pin) &&
+                       std::abs(p.x_mm-x)<0.001 && std::abs(p.y_mm-y)<0.001 &&
+                       std::abs(p.w_mm-w)<0.001 && std::abs(p.h_mm-h)<0.001;
+            })!=1)
+                addIssue("WROOM_LAND", LrcSeverity::Error, "模组焊盘与原厂推荐位置不符", std::to_string(pin));
+        };
+        for (int i=0; i<14; ++i)
+        {
+            match(1+i, -8.75, -5.26+1.27*i, 1.5, .9);
+            match(27+i, 8.75, 11.25-1.27*i, 1.5, .9);
+        }
+        for (int i=0; i<12; ++i) match(15+i,-6.985+1.27*i,12.5,.9,1.5);
+        for (int i=-1; i<=1; ++i)
+            for (int j=-1; j<=1; ++j) match(41,-1.5+1.4*i,2.46+1.4*j,.9,.9);
+    }
+
+    // Only bare, standardized double-row header/socket families. Other
+    // connectors (e.g. active modules) can legitimately have functional pins.
+    const auto headerName = [](std::string_view name) {
+        name.remove_prefix(name.rfind(':') + 1);
+        return name.starts_with("HDR_2x") || name.starts_with("SKT_2x");
+    };
+    if (headerName(fpName) || headerName(ExtractQuotedAfter(footprint_mod_text, "(footprint \"")) ||
+        headerName(ExtractQuotedAfter(symbol_sexpr, "(property \"Footprint\" ")))
+    {
+        for (const auto& pin : symPins)
+            if (pin.electrical_type != "passive")
+                addIssue("HEADER_CONTACT_TYPE", LrcSeverity::Error,
+                         "双排连接器触点需要核对电气类型", pin.number + " · " + pin.electrical_type);
     }
 
     // Separate copper pads vs NPTH holes
@@ -937,7 +1092,11 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
              fpLow.find("smc") != std::string::npos || fpLow.find("led_") != std::string::npos ||
              fpLow.find("tantalum") != std::string::npos || fpLow.find("cp_") != std::string::npos ||
              catLow == "diode" || catLow == "led");
-        if (isPolarized && !copperPads.empty())
+        // The stock SOD-323 protection template is bidirectional. Other SOD-323 devices
+        // still require the conventional direction check.
+        const bool bidirectional = source_kind_hint == "builtin" && fpLow == "sod-323" &&
+            ExtractQuotedAfter(symbol_sexpr, "(symbol ") == "D_TVS";
+        if (isPolarized && !bidirectional && !copperPads.empty())
         {
             bool asymmetricLines = false;
             if (!silkSegs.empty())
@@ -952,12 +1111,33 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
                 const double leftSpan  = std::abs(padCx - sMinX);
                 const double rightSpan = std::abs(sMaxX - padCx);
                 if (std::abs(leftSpan - rightSpan) > 0.18) asymmetricLines = true;
+                // A closed outline with minus and plus signs can have a symmetric bounding box.
+                // Require two isolated horizontal strokes and the transverse stroke on the plus.
+                if (copperPads.size() == 2 && !asymmetricLines)
+                {
+                    const double midY = (padMinY + padMaxY) / 2;
+                    bool minus = false, plus = false;
+                    for (const auto& h : silkSegs)
+                    {
+                        if (std::abs(h.y0 - midY) > .01 || std::abs(h.y1 - midY) > .01 ||
+                            std::abs(h.x1 - h.x0) < .20) continue;
+                        const double x = (h.x0 + h.x1) / 2;
+                        if (x > padMinX && x < padMaxX) continue;
+                        const bool cross = std::any_of(silkSegs.begin(), silkSegs.end(), [&](const auto& v) {
+                            return std::abs(v.x0 - x) < .01 && std::abs(v.x1 - x) < .01 &&
+                                   std::min(v.y0, v.y1) < midY - .08 && std::max(v.y0, v.y1) > midY + .08;
+                        });
+                        if (x < padMinX && !cross) minus = true;
+                        if (x > padMaxX && cross) plus = true;
+                    }
+                    asymmetricLines = minus && plus;
+                }
             }
             if (!hasAsymSilk && !asymmetricLines)
             {
                 addIssue("MISSING_POLARITY_SILKSCREEN", LrcSeverity::Warning,
                          "极性器件封装缺少清晰的非对称极性丝印标识",
-                         "建议在阴极/正极侧补齐 U 形丝印框或极性标记");
+                         "建议在阴极侧加短线，按实际引脚定义核对方向");
             }
         }
     }
@@ -966,11 +1146,13 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
     if (!model_3d_path.empty())
     {
         double mx0 = 0, mx1 = 0, my0 = 0, my1 = 0, mz0 = 0, mz1 = 0;
-        if (Measure3dModelBoundsMm(model_3d_path, mx0, mx1, my0, my1, mz0, mz1))
+        StepGeometry geometry;
+        if (MeasureGeometry(model_3d_path, &geometry, mx0, mx1, my0, my1, mz0, mz1))
         {
             // Transform scaled bounding box corners by modelTx rotation + offset
             constexpr double kD2R = 3.14159265358979323846 / 180.0;
-            const double rx = modelTx.rot_x * kD2R, ry = modelTx.rot_y * kD2R, rz = modelTx.rot_z * kD2R;
+            // The renderer and STEP_PCB_MODEL both negate the stored Euler angles.
+            const double rx = -modelTx.rot_x * kD2R, ry = -modelTx.rot_y * kD2R, rz = -modelTx.rot_z * kD2R;
             const double cx = std::cos(rx), sx = std::sin(rx);
             const double cy = std::cos(ry), sy = std::sin(ry);
             const double cz = std::cos(rz), sz = std::sin(rz);
@@ -999,14 +1181,53 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
             }
             const double dx = std::abs(rMaxX - rMinX);
             const double dy = std::abs(rMaxY - rMinY);
-            const double dz = std::abs(rMaxZ - rMinZ);
-            rep.dimensions.height_mm = std::round(dz * 100.0) / 100.0;
+            // Installed height above the seating plane excludes through-hole tails.
+            rep.dimensions.height_mm = std::round(std::max(0.0, rMaxZ) * 100.0) / 100.0;
 
             if (!copperPads.empty())
             {
                 const double padSpanMax = std::max(0.5, std::max(rep.dimensions.span_x_mm, rep.dimensions.span_y_mm));
                 const double m3dSpanMax = std::max(dx, dy);
-                if (m3dSpanMax > padSpanMax * 2.2 || m3dSpanMax < padSpanMax * 0.28)
+                // Negative Z is allowed only for evidence of tails inside plated holes.
+                // A buried housing or an extra translation is still reported.
+                std::set<const ParsedModPad*> through, reached;
+                for (const auto& p : copperPads)
+                    if (p.is_tht && !p.is_npth && p.drill_mm > 0.0) through.insert(&p);
+                bool tailsOnly = !through.empty() && !geometry.vertices.empty();
+                bool seated = false;
+                for (const auto& point : geometry.vertices)
+                {
+                    const double x0 = point[0] * modelTx.scl_x;
+                    const double y0 = point[1] * modelTx.scl_y;
+                    const double z0 = point[2] * modelTx.scl_z;
+                    const double y1 = y0 * cx - z0 * sx;
+                    const double z1 = y0 * sx + z0 * cx;
+                    const double x2 = x0 * cy + z1 * sy;
+                    const double z = -x0 * sy + z1 * cy + modelTx.off_z;
+                    if (std::abs(z) <= 0.15) seated = true;
+                    if (z >= -0.05 || !tailsOnly) continue;
+                    const double x = x2 * cz - y1 * sz + modelTx.off_x;
+                    const double y = -(x2 * sz + y1 * cz + modelTx.off_y);
+                    auto hit = std::find_if(copperPads.begin(), copperPads.end(), [&](const auto& p) {
+                        if (!p.is_tht || p.is_npth || p.drill_mm <= 0) return false;
+                        // A rotated oblong drill is a line segment swept by a circle.
+                        // Compare each physical hole, including repeated SH numbers.
+                        const double w = p.drill_mm, h = p.drill_y_mm > 0 ? p.drill_y_mm : w;
+                        const double a = p.angle_deg * 0.017453292519943295;
+                        const double u = (x - p.x_mm) * std::cos(a) - (y - p.y_mm) * std::sin(a);
+                        const double v = (x - p.x_mm) * std::sin(a) + (y - p.y_mm) * std::cos(a);
+                        const double r = std::min(w, h) * 0.5;
+                        return std::hypot(std::max(0.0, std::abs(u) - w * 0.5 + r),
+                                          std::max(0.0, std::abs(v) - h * 0.5 + r)) <= r + 0.01;
+                    });
+                    if (hit == copperPads.end()) tailsOnly = false;
+                    else reached.insert(&*hit);
+                }
+                const bool oversized = m3dSpanMax > padSpanMax * 2.2;
+                const bool confirmedProjection = oversized && tailsOnly && seated && reached == through &&
+                    through.size() == copperPads.size() && through.size() >= 4 &&
+                    MatchesOverhangingBody(footprint_mod_text,rMinX,rMaxX,-rMaxY,-rMinY);
+                if ((oversized && !confirmedProjection) || m3dSpanMax < padSpanMax * 0.28)
                 {
                     addIssue("MODEL_3D_SCALE", LrcSeverity::Warning,
                              "3D 模型外形 (" + Fmt2(dx) + "×" + Fmt2(dy) + " mm) 与 2D 焊盘跨距 (" +
@@ -1014,7 +1235,7 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
                              "请检查 STEP/WRL 单位缩放或旋转对齐");
                 }
                 const double seatedMinZ = rMinZ;
-                if (seatedMinZ > 0.35 || seatedMinZ < -0.60)
+                if (seatedMinZ > 0.35 || (seatedMinZ < -0.60 && !(tailsOnly && seated && reached == through)))
                 {
                     addIssue("MODEL_3D_Z_OFFSET", LrcSeverity::Warning,
                              "3D 模型 Z 轴底部偏移异常 (" + Fmt2(seatedMinZ) + " mm)",
@@ -1022,8 +1243,18 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
                 }
             }
         }
+        else
+        {
+            addIssue("MODEL_3D_UNREADABLE", LrcSeverity::Warning,
+                     "无法读取三维实体，不能核实装配高度", "请核实模型路径、格式与 CAD 支持");
+        }
     }
 
+    return FinishAudit(std::move(rep));
+}
+
+static LibraryAuditReport FinishAudit(LibraryAuditReport rep)
+{
     rep.passed = (rep.error_count == 0);
     if (!rep.passed)
     {
@@ -1035,11 +1266,6 @@ LibraryAuditReport AuditLibraryItemLrc(std::string_view             symbol_sexpr
     {
         rep.recommended_verify_status = "unverified";
         rep.summary = "LRC 通过（含 " + std::to_string(rep.warning_count) + " 项提醒，待核查）";
-    }
-    else if (source_kind_hint == "builtin")
-    {
-        rep.recommended_verify_status = "verified";
-        rep.summary = "LRC 全部 6 项规则通过";
     }
     else
     {
@@ -1056,6 +1282,10 @@ LibraryAuditReport AuditLibraryFilesLrc(const std::filesystem::path& sym_lib_pat
                                         const std::filesystem::path& model_3d_path,
                                         std::string_view             source_kind_hint)
 {
+    // The exact default is mandatory during seeding. A real orderable part
+    // can legitimately select another size of a reusable symbol.
+    const bool checkDefault = source_kind_hint == "builtin_default";
+    if (checkDefault) source_kind_hint = "builtin";
     std::string symEntry;
     std::string modText;
     std::error_code ec;
@@ -1091,7 +1321,130 @@ LibraryAuditReport AuditLibraryFilesLrc(const std::filesystem::path& sym_lib_pat
     }
 
     const std::string fpHint = mod_file_path.empty() ? std::string() : lixteen::util::PathToUtf8(mod_file_path.stem());
-    return AuditLibraryItemLrc(symEntry, modText, fpHint, category_hint, model_3d_path, source_kind_hint);
+    auto report = AuditLibraryItemLrc(symEntry, modText, fpHint, category_hint, model_3d_path, source_kind_hint);
+    auto fail = [&](const char* code, const char* msg, const std::filesystem::path& path) {
+        report.issues.push_back({code, LrcSeverity::Error, msg, lixteen::util::PathToUtf8(path)});
+        ++report.error_count;
+    };
+    // Empty paths are valid for standalone audits. An explicitly requested
+    // file that failed to load must not silently downgrade to a standalone audit.
+    if ((!sym_lib_path.empty() || !symbol_name.empty()) && symEntry.empty())
+        fail("MISSING_SYMBOL", "指定的符号不存在或无法读取", sym_lib_path);
+    if (!mod_file_path.empty() && modText.find("(footprint ") == std::string::npos &&
+        modText.find("(module ") == std::string::npos)
+        fail("MISSING_FOOTPRINT", "指定的封装不存在或无法读取", mod_file_path);
+    if (!model_3d_path.empty() && !std::filesystem::is_regular_file(model_3d_path, ec))
+        fail("MISSING_MODEL", "指定的三维模型不存在", model_3d_path);
+    // Restrict stock policy to a qualified catalog entry. Imports and
+    // standalone user symbols may legitimately have other bindings.
+    if (checkDefault && !symEntry.empty())
+    {
+        const auto id = lixteen::util::PathToUtf8(sym_lib_path.stem()) + ":" + std::string(symbol_name);
+        for (const auto& sym : db_detail::BuiltinSymbolCatalog())
+        {
+            if (sym.symbol_id != id) continue;
+            const auto link = ExtractQuotedAfter(symEntry, "(property \"Footprint\" ");
+            if (sym.default_footprint_id.empty())
+            {
+                if (stock::PlainPassive(id))
+                {
+                    if (!link.empty())
+                        fail("PASSIVE_DEFAULT", "普通阻容感符号应保留空封装，按具体型号选型", sym_lib_path);
+                    break;
+                }
+                if (!link.empty() || !mod_file_path.empty() || !model_3d_path.empty())
+                    fail("VIRTUAL_BINDING", "电源标记或示例不应默认绑定实体资源", sym_lib_path);
+                if (symbol_name == "MCU_Generic_16" &&
+                    (symEntry.find("(on_board no)") == std::string::npos ||
+                     symEntry.find("(in_bom no)") == std::string::npos ||
+                     symEntry.find("(in_pos_files no)") == std::string::npos))
+                    fail("DEMO_OUTPUT", "示例未排除生产输出", sym_lib_path);
+                break;
+            }
+            const auto& fps = db_detail::BuiltinFootprintCatalog();
+            const auto fp = std::find_if(fps.begin(), fps.end(), [&](const auto& item) {
+                return item.footprint_id == sym.default_footprint_id || item.kicad_fpid == sym.default_footprint_id;
+            });
+            if (fp == fps.end() || link != fp->kicad_fpid)
+            {
+                fail("STOCK_DEFAULT_LINK", "符号默认封装与内置目录不一致", sym_lib_path);
+                break;
+            }
+            if (mod_file_path.empty()) break; // symbol-only inspection
+            const auto pos = link.find(':');
+            const auto nick = link.substr(0, pos);
+            if (fpHint != link.substr(pos + 1) || mod_file_path.parent_path().filename() != nick + ".pretty" ||
+                ExtractQuotedAfter(modText, "(footprint ") != fpHint)
+                fail("STOCK_PACKAGE", "所选封装与符号的默认封装不一致", mod_file_path);
+            if (report.matched_pin_count != sym.pin_count ||
+                std::any_of(report.issues.begin(), report.issues.end(),
+                            [](const auto& i) { return i.code == "ORPHAN_COPPER_PAD"; }))
+                fail("STOCK_PIN_MAP", "默认封装引脚与焊盘号未完整对应", mod_file_path);
+            const auto uri = ExtractQuotedAfter(modText, "(model ");
+            if (fpHint == "TP_D1.5_SMD")
+            {
+                if (!uri.empty() || !model_3d_path.empty())
+                    fail("BARE_PAD_MODEL", "裸铜测试点不应引用实体模型", mod_file_path);
+                break;
+            }
+            if (fpHint.starts_with("HDR_1x") && fpHint.ends_with("_P2.54_V")) break;
+            const auto dir = Model3dShapesDirForFpLib(nick);
+            if (uri != "${KICAD10_3DMODEL_DIR}/" + dir + "/" + fpHint + ".wrl")
+                fail("STOCK_MODEL_URI", "内置默认模型引用不符", mod_file_path);
+            const auto root = mod_file_path.parent_path().parent_path().parent_path() / "3dmodels" / dir;
+            if (!model_3d_path.empty() && model_3d_path != root / (fpHint + ".wrl") &&
+                model_3d_path != root / (fpHint + ".step"))
+                fail("STOCK_MODEL_PATH", "所选模型路径与封装不符", model_3d_path);
+            for (bool step : {false, true})
+            {
+                const auto file = root / (fpHint + (step ? ".step" : ".wrl"));
+                if (!std::filesystem::is_regular_file(file, ec) || std::filesystem::is_symlink(file, ec))
+                {
+                    fail("STOCK_MODEL_FILE", "缺少配套的内置模型", file);
+                    continue;
+                }
+                std::ifstream in(file, std::ios::binary);
+                char buf[512];
+                in.read(buf, sizeof(buf));
+                const std::string_view head(buf, static_cast<size_t>(in.gcount()));
+                const bool ok = step ? head.starts_with("ISO-10303-21;") &&
+                            head.find("FILE_NAME('" + fpHint + ".step'") != head.npos :
+                            head.starts_with("#VRML V2.0 utf8") && head.find(": " + fpHint + "\n") != head.npos;
+                if (!ok) fail("STOCK_MODEL_ID", "模型格式或内置标识不符，需复核", file);
+            }
+            break;
+        }
+    }
+    if (source_kind_hint == "builtin" && !mod_file_path.empty())
+    {
+        for (const auto& row : stock::SingleHeaders())
+        {
+            if (fpHint != row.stem) continue;
+            if (!model_3d_path.empty() && model_3d_path.stem() != row.stem)
+                fail("HEADER_MODEL_BINDING", "所选三维模型与单排封装不对应", model_3d_path);
+            const auto dir = mod_file_path.parent_path().parent_path().parent_path() /
+                             "3dmodels" / Model3dShapesDirForFpLib(kLxFpConn);
+            // Compare deterministic stock assets as a pair. This also detects
+            // swapped pin counts and displaced interior pins with identical bounds.
+            auto check = [&](const char* ext, const std::string& expected) {
+                const auto file = dir / (row.stem + ext);
+                if (!std::filesystem::is_regular_file(file, ec) || std::filesystem::is_symlink(file, ec) ||
+                    expected.empty() || std::filesystem::file_size(file, ec) != expected.size())
+                {
+                    fail("HEADER_MODEL_FILE", "单排配套模型缺失或长度异常", file);
+                    return;
+                }
+                std::ifstream stream(file, std::ios::binary);
+                std::string bytes(expected.size(), char{});
+                if (!stream.read(bytes.data(), bytes.size()) || bytes != expected)
+                    fail("HEADER_MODEL_CHANGED", "单排配套模型与内置版本不同，需复核", file);
+            };
+            check(".wrl", row.Vrml());
+            check(".step", stock::ConnectorStep(row.stem, false, row.pins, row.pitch));
+            break;
+        }
+    }
+    return FinishAudit(std::move(report));
 }
 
 Model3dBoundsMm Measure3dModelBoundsMm(const std::filesystem::path& model_path)

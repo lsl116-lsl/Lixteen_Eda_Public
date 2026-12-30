@@ -1,3 +1,10 @@
+#include "lixteen/library/candidate_intake.h"
+#include "lixteen/library/connector_import.h"
+#include "header_models.h"
+#include "lcsc_model.h"
+#include "step_geometry.h"
+#include "lcsc_request_policy.h"
+#include <mutex>
 #include "library/lcsc_importer_internal.h"
 #include "lixteen/agent/sch_synthesis.h"
 #include "lixteen/ai/ai_check_engine.h"
@@ -109,6 +116,7 @@ struct SimpleHttpResult
 {
     bool        ok          = false;
     int         status_code = 0;
+    std::chrono::seconds retry_after{};
     std::string body;
     std::string content_type;
     std::string error;
@@ -155,7 +163,7 @@ SimpleHttpResult HttpRequestWinHttp(const wchar_t*     method,
     const DWORD accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
 #endif
     HINTERNET hSession = WinHttpOpen(
-        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        L"ViaLeap-EDA (Lixteen component importer)",
         accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
     {
@@ -216,6 +224,33 @@ SimpleHttpResult HttpRequestWinHttp(const wchar_t*     method,
     WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     res.status_code = static_cast<int>(status);
+    if (status == 403 || status == 429)
+    {
+        DWORD seconds = 0;
+        DWORD bytes = sizeof(seconds);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
+                                nullptr, &seconds, &bytes, nullptr))
+            res.retry_after = std::chrono::seconds(seconds);
+        else
+        {
+            SYSTEMTIME target{};
+            bytes = sizeof(target);
+            FILETIME when{}, now{};
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_SYSTEMTIME,
+                                    nullptr, &target, &bytes, nullptr) && SystemTimeToFileTime(&target, &when))
+            {
+                GetSystemTimeAsFileTime(&now);
+                auto ticks = [](FILETIME t) {return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime;};
+                if (ticks(when) > ticks(now))
+                    res.retry_after = std::chrono::seconds((ticks(when)-ticks(now)+9999999)/10000000);
+            }
+        }
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        res.error = "HTTP " + std::to_string(status);
+        return res;
+    }
 
     wchar_t ctBuf[128]{};
     DWORD ctBytes = sizeof(ctBuf);
@@ -225,16 +260,20 @@ SimpleHttpResult HttpRequestWinHttp(const wchar_t*     method,
         const int ulen = WideCharToMultiByte(CP_UTF8, 0, ctBuf, -1, nullptr, 0, nullptr, nullptr);
         if (ulen > 1)
         {
-            res.content_type.resize(static_cast<std::size_t>(ulen - 1));
+            res.content_type.resize(static_cast<std::size_t>(ulen));
             WideCharToMultiByte(CP_UTF8, 0, ctBuf, -1, res.content_type.data(), ulen, nullptr, nullptr);
+            res.content_type.pop_back();
         }
     }
 
     std::string body;
     bool        oversized = false;
     DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0)
+    bool incomplete = false;
+    for (;;)
     {
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) { incomplete = true; break; }
+        if (avail == 0) break;
         if (body.size() >= max_bytes || avail > max_bytes - body.size())
         {
             oversized = true;
@@ -243,7 +282,11 @@ SimpleHttpResult HttpRequestWinHttp(const wchar_t*     method,
         const std::size_t oldSz = body.size();
         body.resize(oldSz + avail);
         DWORD readN = 0;
-        if (!WinHttpReadData(hReq, body.data() + oldSz, avail, &readN)) break;
+        if (!WinHttpReadData(hReq, body.data() + oldSz, avail, &readN) || readN == 0)
+        {
+            incomplete = true;
+            break;
+        }
         body.resize(oldSz + readN);
     }
 
@@ -251,6 +294,11 @@ SimpleHttpResult HttpRequestWinHttp(const wchar_t*     method,
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
 
+    if (incomplete)
+    {
+        res.error = "网络响应未读完，已丢弃不完整的数据";
+        return res;
+    }
     if (oversized)
     {
         res.error = "服务器响应体积超出限制";
@@ -270,7 +318,15 @@ SimpleHttpResult HttpRequestWinHttp(const wchar_t*     method,
 
 SimpleHttpResult HttpGetWinHttp(const std::string& url, int timeout_ms, std::size_t max_bytes = 24ULL * 1024ULL * 1024ULL)
 {
-    return HttpRequestWinHttp(L"GET", url, nullptr, {}, timeout_ms, max_bytes);
+    static lcsc_detail::ServiceRequests components, models, catalogue;
+    const auto send = [&] { return HttpRequestWinHttp(L"GET", url, nullptr, {}, timeout_ms, max_bytes); };
+    if (url.starts_with("https://easyeda.com/"))
+        return components.Run("EasyEDA 元件", std::chrono::seconds(12), send);
+    if (url.starts_with("https://modules.easyeda.com/"))
+        return models.Run("EasyEDA 模型", std::chrono::milliseconds(1200), send);
+    if (url.starts_with("https://wmsc.lcsc.com/"))
+        return catalogue.Run("立创商城", std::chrono::milliseconds(1500), send);
+    return send();
 }
 
 SimpleHttpResult HttpPostJsonWinHttp(const std::string& url, const std::string& json_body, int timeout_ms)
@@ -323,7 +379,7 @@ std::string ExtractLcscCodeFromInput(std::string_view raw_input)
     if (s.empty()) return {};
 
     // Case 1: Pure LCSC code ("C2040", "c2911197") — real LCSC codes start with C[1-9] (never C0603/C0402)
-    if ((s[0] == 'C' || s[0] == 'c') && s.size() >= 4 && s.size() <= 10 &&
+    if ((s[0] == 'C' || s[0] == 'c') && s.size() >= 4 && s.size() <= 11 &&
         s[1] >= '1' && s[1] <= '9')
     {
         bool allDigits = true;
@@ -350,7 +406,7 @@ std::string ExtractLcscCodeFromInput(std::string_view raw_input)
         return {};
     }
 
-    // Scan for C[1-9][0-9]{2,8} bounded by non-alnum chars inside URL/reference
+    // Scan for C[1-9][0-9]{2,9} bounded by non-alnum chars inside URL/reference
     for (std::size_t i = 0; i < s.size(); ++i)
     {
         if (s[i] != 'C' && s[i] != 'c') continue;
@@ -361,7 +417,7 @@ std::string ExtractLcscCodeFromInput(std::string_view raw_input)
         while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
         const std::size_t digits = j - (i + 1);
         const bool rightOk = (j >= s.size()) || !std::isalnum(static_cast<unsigned char>(s[j]));
-        if (digits >= 3 && digits <= 9 && rightOk)
+        if (digits >= 3 && digits <= 10 && rightOk)
         {
             return "C" + s.substr(i + 1, digits);
         }
@@ -979,6 +1035,12 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
 
     if (!rawModText.empty())
     {
+        // The EasyEDA component response can arrive without the separate marketplace category.
+        if (IsHeaderPackage(out)) out.category = std::string(lixteen::contracts::kCatConnectorMech);
+        const auto drill = ReviewHeaderDrills(out, rawModText);
+        if (!drill.error.empty()) { out.error = drill.error; return out; }
+        if (!drill.note.empty())
+            out.specs = drill.note + (out.specs.empty() ? "" : " | " + out.specs);
         // Preliminary DFM geometry audit so naming standardizer receives exact pad count, pitch, body WxH, EP!
         const auto probeAudit = SanitizeKicadModAndAuditDfm(rawModText);
         out.standardized_fp = NormalizeFootprintNameToLixteenStandard(
@@ -991,6 +1053,31 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
             probeAudit.ep_w_mm,
             probeAudit.ep_h_mm,
             (probeAudit.has_tht && !probeAudit.has_smd) ? "THT" : "SMD");
+
+        // Package labels describe contacts, not the sum of contacts, shell tabs and exposed pads.
+        const auto raw = Lower(out.raw_footprint_name);
+        const auto mpn = Lower(out.mpn);
+        auto importedName = [&](const std::string& name) {
+            out.standardized_fp.lib_nick = kLxFpUser;
+            out.standardized_fp.fp_name = out.standardized_fp.base_fp_name = name;
+            out.standardized_fp.full_fpid = std::string(kLxFpUser) + ":" + name;
+        };
+        if (mpn == "tp4056-42-esop8" && raw.starts_with("esop-8_") && probeAudit.has_ep &&
+            probeAudit.pad_count == 9 && rawModText.find("(pad \"9\" smd ") != std::string::npos)
+            importedName("ESOP-8_TP4056_EP9");
+        else if (mpn == "type-c-31-m-17" && raw.starts_with("usb-c-smd_10p-") &&
+                 probeAudit.pad_count == 10 && rawModText.find("(pad \"0\" thru_hole ") != std::string::npos)
+            importedName("USB_C_6P_31_M_17_OEM");
+        else if (raw.starts_with("conn-smd_") && (mpn.starts_with("pz") || mpn.starts_with("pm")) &&
+                 probeAudit.pad_count >= 4 && probeAudit.pad_count % 2 == 0 && probeAudit.pitch_mm > 0.0)
+        {
+            // The family hint never replaces the physical grid and pin-set checks at commit.
+            const auto name = NormalizeFootprintNameToLixteenStandard(
+                std::string("HDR-SMD_") + out.raw_footprint_name.substr(9) +
+                (mpn.starts_with("pm") ? "-F-R2-C" : "-M-R2-C") + std::to_string(probeAudit.pad_count / 2),
+                out.category, probeAudit.pad_count, probeAudit.pitch_mm);
+            importedName(name.fp_name);
+        }
 
         if (!opts.override_fp_name.empty())
         {
@@ -1052,6 +1139,12 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
         {
             out.model_3d_wrl_text = ConvertEasyEdaObjToVrml2(easyeda_3d_obj, 0.0, 0.0, 0.0);
         }
+        if (opts.download_3d && ApplyHeaderModel(out,rawModText) && out.lcsc_part=="C492427")
+        {
+            // Datum correction alone cannot reconcile the two different housings.
+            out.model_3d_wrl_text=StepPreviewWrl(out.model_3d_step_text);
+            if (out.model_3d_wrl_text.empty()) out.specs += " | STEP 预览重建失败，未沿用异版 OBJ";
+        }
         const bool hasStep = !out.model_3d_step_text.empty();
         const bool hasWrl  = !out.model_3d_wrl_text.empty();
         out.has_real_3d_model = hasStep || hasWrl;
@@ -1087,19 +1180,13 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
     //    - Standard small passive chip packages (0201~1206 / CP_Elec / CP_Tant / LED_0402~0805) reuse Lixteen's unified standard footprints.
     //    - ALL ICs, connectors, modules, MOSFETs/BJTs, power inductors, crystals, switches & special parts preserve
     //      the exact 1:1 EasyEDA/LCSC official footprint file (never substituted with a generic local footprint!).
-    const bool allowFpReuse = opts.reuse_existing_footprint &&
-                              (!opts.reuse_only_standard_small_fp ||
-                               IsStandardSmallPassiveFootprint(out.category, out.standardized_fp));
+    const bool allowFpReuse = opts.reuse_existing_footprint && opts.override_fp_name.empty() &&
+                              IsStandardSmallPassiveFootprint(out.category, out.standardized_fp);
     if (existing_db)
     {
         if (allowFpReuse)
         {
-            auto existingFp = existing_db->FindFootprintCopy(out.standardized_fp.full_fpid);
-            if (!existingFp) existingFp = existing_db->FindFootprintCopy(out.standardized_fp.fp_name);
-            if (!existingFp && !out.geom_fingerprint.empty())
-            {
-                existingFp = existing_db->FindFootprintByGeometryFingerprintCopy(out.geom_fingerprint);
-            }
+            auto existingFp = existing_db->FindExactFootprint(out.standardized_fp.full_fpid);
             if (existingFp)
             {
                 out.footprint_exists_in_db = true;
@@ -1110,7 +1197,7 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
         {
             // When importing a 1:1 EasyEDA original IC/connector footprint whose generic name collides with a built-in
             // footprint (e.g. SOT-23-6 / SOIC-8), suffix with _<LCSC> so it stays 1:1 exact without hijacking the builtin!
-            const auto existingBuiltin = existing_db->FindFootprintCopy(out.standardized_fp.fp_name);
+            const auto existingBuiltin = existing_db->FindExactFootprint(out.standardized_fp.fp_name);
             if (existingBuiltin && existingBuiltin->source_kind == "builtin")
             {
                 const std::string disambig = out.standardized_fp.fp_name + "_" + out.lcsc_part;
@@ -1154,13 +1241,19 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
     //    - Passives / verified 2-pin discretes / 2&4-pin crystals / tactile switches -> Reuse Lixteen clean built-in symbol!
     //    - ALL ICs, connectors, modules, MOSFETs/BJTs, special parts -> 1:1 Direct conversion of EasyEDA official symbol
     //      (preserving all original graphics, pin positions & multi-unit subparts!).
-    std::vector<TabularPinRow> symPins = ExtractEasyEdaSymbolPins(symDataStr);
+    bool invalidPinCode = false;
+    auto symPins = ExtractEasyEdaSymbolPins(symDataStr, invalidPinCode);
+    if (IsHeaderPackage(out) && invalidPinCode)
+    {
+        out.error = "连接器源引脚编号或电气类型码无法识别，未自动转为无源脚";
+        return out;
+    }
 
     std::string canonSymLib;
     std::string canonSymName;
     const bool hasMultiSubparts =
         r.contains("subparts") && r["subparts"].is_array() && r["subparts"].size() >= 2;
-    if (opts.override_sym_name.empty() && !hasMultiSubparts &&
+    if (!IsHeaderPackage(out) && opts.override_sym_name.empty() && !hasMultiSubparts &&
         ResolveCanonicalStandardSymbolForLcsc(out, symPins, canonSymLib, canonSymName))
     {
         out.reuse_builtin_symbol     = true;
@@ -1252,6 +1345,39 @@ LcscFetchedComponent ParseEasyEdaComponentPayloads(
     return out;
 }
 
+SupplierModel FetchSupplierModel(const PartRecord& p, const FootprintRecord& f,
+                                 bool refresh, SupplierDownloads* batch)
+{
+    std::string refusal;
+    auto get=[&](const std::string& base,const std::string& path,size_t limit) {
+        if (!refusal.empty()) return std::string{};
+        std::string* key=nullptr;
+        std::string* body=nullptr;
+        if (batch)
+        {
+            if (path.starts_with("/api/products/")) { key=&batch->componentPath; body=&batch->component; }
+            else if (path.starts_with("/3dmodel/")) { key=&batch->meshPath; body=&batch->mesh; }
+            else { key=&batch->solidPath; body=&batch->solid; }
+            if (*key==path) return *body;
+        }
+        auto response=HttpGetWinHttp(base+path,18000,limit);
+        if (response.status_code==403 || response.status_code==429)
+            refusal="立创 HTTP "+std::to_string(response.status_code)+"，已暂停";
+        if (batch && !refusal.empty()) throw std::runtime_error("supplier paused");
+        if (batch && response.ok && !response.body.empty())
+        {
+            *key=path;
+            *body=response.body;
+        }
+        return response.ok ? std::move(response.body) : std::string{};
+    };
+    auto result=ResolveSupplierModel(p,f,
+        [&](const std::string& path){return get("https://easyeda.com",path,4u*1024u*1024u);},
+        [&](const std::string& path){return get("https://modules.easyeda.com",path,24u*1024u*1024u);},refresh);
+    if (result.file.empty() && !refusal.empty()) result.status=refusal;
+    return result;
+}
+
 LcscFetchedComponent FetchLcscComponentFull(
     std::string_view         lcsc_input,
     const PartsDatabase*     existing_db,
@@ -1266,7 +1392,17 @@ LcscFetchedComponent FetchLcscComponentFull(
     }
 
     const std::string eeUrl = opts.easyeda_api_base + "/api/products/" + code + "/components?version=6.4.19.5";
-    const auto eeResp = HttpGetWinHttp(eeUrl, opts.timeout_ms);
+    static lcsc_detail::CadSessionCache cache;
+    const bool standard = opts.easyeda_api_base == "https://easyeda.com" &&
+                          opts.easyeda_3d_base == "https://modules.easyeda.com";
+    auto saved = standard ? cache.Get(code, opts.download_3d) : std::nullopt;
+    SimpleHttpResult eeResp;
+    if (saved)
+    {
+        eeResp.ok = true;
+        eeResp.body = std::move(saved->component);
+    }
+    else eeResp = HttpGetWinHttp(eeUrl, opts.timeout_ms);
     if (!eeResp.ok || eeResp.body.empty())
     {
         out.error = "获取立创/EasyEDA 元件库数据失败 (" + code + "): " + eeResp.error;
@@ -1290,14 +1426,27 @@ LcscFetchedComponent FetchLcscComponentFull(
                              std::all_of(prelim.model_3d_uuid.begin(), prelim.model_3d_uuid.end(), [](unsigned char c) {
                                  return std::isxdigit(c) != 0 || c == '-' || c == '_';
                              });
-    if (opts.download_3d && valid3dUuid)
+    if (!prelim.ok) return prelim;
+    // Always request the original CAD first, including connectors with a local fallback.
+    if (saved && opts.download_3d)
+    {
+        stepText = std::move(saved->step);
+        objText = std::move(saved->obj);
+    }
+    else if (opts.download_3d && valid3dUuid)
     {
         // 1. Official CAD STEP AP214 first (1:1 mm accuracy, preferred for MCAD & KiCad 3D Viewer)
         const std::string stepUrl =
             opts.easyeda_3d_base + "/qAxj6KHrDKw4blvCG8QJPs7Y/" + prelim.model_3d_uuid;
         const auto stepResp =
             HttpGetWinHttp(stepUrl, std::max(opts.timeout_ms, 20000), 24ULL * 1024ULL * 1024ULL);
-        if (stepResp.ok && stepResp.body.find("ISO-10303-21") != std::string::npos)
+        if (stepResp.status_code == 403 || stepResp.status_code == 429)
+        {
+            out.error = stepResp.error;
+            return out;
+        }
+        if (stepResp.ok && stepResp.body.find("ISO-10303-21") != std::string::npos &&
+            stepResp.body.find("END-ISO-10303-21;") != std::string::npos)
         {
             stepText = stepResp.body;
         }
@@ -1305,6 +1454,11 @@ LcscFetchedComponent FetchLcscComponentFull(
         // 2. Also fetch lightweight OBJ mesh for exact height extraction, centroid calibration & VRML2 fallback
         const std::string m3dUrl = opts.easyeda_3d_base + "/3dmodel/" + prelim.model_3d_uuid;
         const auto m3dResp = HttpGetWinHttp(m3dUrl, opts.timeout_ms, 8ULL * 1024ULL * 1024ULL);
+        if (stepText.empty() && (m3dResp.status_code == 403 || m3dResp.status_code == 429))
+        {
+            out.error = m3dResp.error;
+            return out;
+        }
         if (m3dResp.ok && m3dResp.body.find("v ") != std::string::npos)
         {
             objText = m3dResp.body;
@@ -1312,6 +1466,12 @@ LcscFetchedComponent FetchLcscComponentFull(
     }
 
     out = ParseEasyEdaComponentPayloads(code, eeResp.body, marketJson, objText, existing_db, opts, stepText);
+
+    if (standard && !saved && out.ok && !out.kicad_mod_text.empty() &&
+        (!opts.download_3d || (!out.model_3d_step_text.empty() && !out.model_3d_wrl_text.empty())))
+    {
+        cache.Put(code, opts.download_3d, {std::move(eeResp.body), std::move(stepText), std::move(objText)});
+    }
 
     if (opts.download_photo && !out.image_url.empty())
     {
@@ -1493,6 +1653,63 @@ std::vector<LcscSearchItem> ParseLcscCatalogSearchPayload(
     return results;
 }
 
+static LcscSearchItem OfficialDetail(const std::string& directCode, const LcscImportOptions& opts)
+{
+    if (directCode.empty()) return {};
+    const std::string mkUrl = opts.lcsc_api_base + "/ftps/wm/product/detail?productCode=" + directCode;
+    const auto mkResp = HttpGetWinHttp(mkUrl, std::min(opts.timeout_ms, 10000));
+    if (mkResp.ok && !mkResp.body.empty())
+    {
+        const auto doc = nlohmann::json::parse(mkResp.body, nullptr, false);
+        const auto& mr = (doc.is_object() && doc.contains("result") && doc["result"].is_object()) ? doc["result"] : doc;
+        if (mr.is_object() && Upper(Trim(JsonStr(mr, "productCode"))) == directCode)
+        {
+            LcscSearchItem it;
+            it.lcsc_part     = Upper(Trim(JsonStr(mr, "productCode")));
+            it.mpn           = Trim(JsonStr(mr, "productModel"));
+            it.manufacturer  = Trim(JsonStr(mr, "brandNameEn"));
+            it.package_raw   = Trim(JsonStr(mr, "encapStandard"));
+            it.title         = Trim(JsonStr(mr, "productIntroEn", it.mpn));
+            it.stock         = JsonInt(mr, "stockNumber", -1);
+            it.jlcpcb_class  = JsonBool(mr, "isBasic", false) ? "Basic" : "Extended";
+            it.datasheet_url = Trim(JsonStr(mr, "pdfUrl"));
+            if (mr.contains("productImages") && mr["productImages"].is_array() &&
+                !mr["productImages"].empty() && mr["productImages"][0].is_string())
+            {
+                it.image_url = Trim(mr["productImages"][0].get<std::string>());
+            }
+            if (mr.contains("productPriceList") && mr["productPriceList"].is_array() && !mr["productPriceList"].empty())
+            {
+                const auto& p0 = mr["productPriceList"][0];
+                if (p0.is_object())
+                {
+                    if (p0.contains("cnyPrice") && p0["cnyPrice"].is_number()) it.unit_price_cny = p0["cnyPrice"].get<double>();
+                    else if (p0.contains("currencyPrice") && p0["currencyPrice"].is_number()) it.unit_price_cny = p0["currencyPrice"].get<double>();
+                    else if (p0.contains("usdPrice") && p0["usdPrice"].is_number()) it.unit_price_cny = p0["usdPrice"].get<double>() * 7.25;
+                }
+            }
+            return it;
+        }
+    }
+    return {};
+}
+
+LcscVerification LcscVerification::Lookup(std::string_view code)
+{
+    const auto key = Upper(Trim(code));
+    if (key.size() < 2 || key.front() != 'C' || key.find_first_not_of("0123456789", 1) != std::string::npos)
+        return LcscVerification({});
+    return LcscVerification(OfficialDetail(key, {}));
+}
+
+bool LcscVerification::Matches(const PartRecord& local, const LcscSearchItem& remote)
+{
+    const auto code = Upper(Trim(local.lcsc_part));
+    return code.size() > 1 && code.front() == 'C' && code.find_first_not_of("0123456789", 1) == std::string::npos &&
+           code == Upper(Trim(remote.lcsc_part)) && !Trim(local.mpn).empty() && !Trim(local.package_code).empty() &&
+           Trim(local.mpn) == Trim(remote.mpn) && Upper(Trim(local.package_code)) == Upper(Trim(remote.package_raw));
+}
+
 std::vector<LcscSearchItem> SearchLcscCatalog(
     std::string_view         query,
     std::string*             out_err,
@@ -1506,42 +1723,8 @@ std::vector<LcscSearchItem> SearchLcscCatalog(
     const std::string directCode = ExtractLcscCodeFromInput(q);
     if (!directCode.empty())
     {
-        const std::string mkUrl = opts.lcsc_api_base + "/ftps/wm/product/detail?productCode=" + directCode;
-        const auto mkResp = HttpGetWinHttp(mkUrl, std::min(opts.timeout_ms, 10000));
-        if (mkResp.ok && !mkResp.body.empty())
-        {
-            const auto doc = nlohmann::json::parse(mkResp.body, nullptr, false);
-            const auto& mr = (doc.is_object() && doc.contains("result") && doc["result"].is_object()) ? doc["result"] : doc;
-            if (mr.is_object())
-            {
-                LcscSearchItem it;
-                it.lcsc_part     = directCode;
-                it.mpn           = Trim(JsonStr(mr, "productModel", directCode));
-                it.manufacturer  = Trim(JsonStr(mr, "brandNameEn"));
-                it.package_raw   = Trim(JsonStr(mr, "encapStandard"));
-                it.title         = Trim(JsonStr(mr, "productIntroEn", it.mpn));
-                it.stock         = JsonInt(mr, "stockNumber", -1);
-                it.jlcpcb_class  = JsonBool(mr, "isBasic", false) ? "Basic" : "Extended";
-                it.datasheet_url = Trim(JsonStr(mr, "pdfUrl"));
-                if (mr.contains("productImages") && mr["productImages"].is_array() &&
-                    !mr["productImages"].empty() && mr["productImages"][0].is_string())
-                {
-                    it.image_url = Trim(mr["productImages"][0].get<std::string>());
-                }
-                if (mr.contains("productPriceList") && mr["productPriceList"].is_array() && !mr["productPriceList"].empty())
-                {
-                    const auto& p0 = mr["productPriceList"][0];
-                    if (p0.is_object())
-                    {
-                        if (p0.contains("cnyPrice") && p0["cnyPrice"].is_number()) it.unit_price_cny = p0["cnyPrice"].get<double>();
-                        else if (p0.contains("currencyPrice") && p0["currencyPrice"].is_number()) it.unit_price_cny = p0["currencyPrice"].get<double>();
-                        else if (p0.contains("usdPrice") && p0["usdPrice"].is_number()) it.unit_price_cny = p0["usdPrice"].get<double>() * 7.25;
-                    }
-                }
-                results.push_back(std::move(it));
-                return results;
-            }
-        }
+        auto it = OfficialDetail(directCode, opts);
+        if (!it.lcsc_part.empty()) return {std::move(it)};
     }
 
     std::string lastErr;
@@ -1635,6 +1818,11 @@ bool FetchLcscMarketQuote(
         if (out_err) *out_err = "行情 JSON 无效";
         return false;
     }
+    if (Upper(Trim(JsonStr(mr, "productCode"))) != code)
+    {
+        if (out_err) *out_err = "立创返回的物料编码缺失或不一致";
+        return false;
+    }
     if (mr.contains("stockNumber") && mr["stockNumber"].is_number_integer())
         out_stock = mr["stockNumber"].get<int>();
     if (mr.contains("pdfUrl") && mr["pdfUrl"].is_string())
@@ -1663,12 +1851,59 @@ bool FetchLcscMarketQuote(
     return true;
 }
 
+LcscCommitResult CommitLcscCandidate(const LcscFetchedComponent& f,PartsDatabase& db,
+    const std::filesystem::path& root,const LcscImportOptions& opts,HeaderNumbering numbering)
+{
+    LcscCommitResult result;
+    if (!f.ok || f.lcsc_part.empty())
+    {
+        result.error=f.error.empty()?"立创来源缺少有效料号":f.error;return result;
+    }
+    // Retain the connector-specific review, including explicit numbering consent.
+    const auto plan=PlanLibraryImport(f,db,root,opts,numbering);
+    if (!plan.error.empty()) {result.error=plan.error;return result;}
+    IntakeDraft draft;
+    draft.source=IntakeSource::Lcsc;draft.origin=f.lcsc_part;draft.sku=f.lcsc_part;
+    draft.mpn=f.mpn;draft.manufacturer=f.manufacturer;draft.specs=f.specs;draft.category=f.category;
+    draft.params=f.params_json;draft.stock=f.lcsc_stock;draft.price=f.lcsc_price_cny;
+    draft.supplierClass=f.jlcpcb_class;draft.imageUrl=f.image_url;draft.tiers=f.price_tiers_json;
+    draft.purchase=opts.extra_purchase_url.empty()?f.purchase_url:opts.extra_purchase_url;
+    draft.datasheet=f.datasheet_url;draft.symbol=plan.symbol;draft.footprint=plan.footprint;
+    draft.originalFp=f.raw_footprint_name;draft.originalSymbol=f.raw_symbol_name;
+    draft.name=opts.override_fp_name.empty()?plan.stem:opts.override_fp_name;
+    draft.symbolName=opts.override_sym_name;
+    draft.notes=plan.drill_note+" "+plan.electrical_note+" "+plan.mapping;
+    draft.notes=util::TrimAscii(draft.notes);
+    if (!f.model_3d_step_text.empty())
+    {
+        draft.model=f.model_3d_step_text;draft.extension=".step";draft.preview=f.model_3d_wrl_text;
+    }
+    else if (!f.model_3d_wrl_text.empty()){draft.model=f.model_3d_wrl_text;draft.extension=".wrl";}
+    auto check=CandidateIntake::Preview(db,draft);
+    if (check.error.empty()) check=CandidateIntake::Commit(db,draft,check.token);
+    result.ok=check.error.empty();result.error=check.error;
+    result.part_id=check.partId;result.symbol_lib_id=check.symbolId;result.footprint_fpid=check.fpId;
+    result.reused_existing_footprint=check.reuseFp;
+    // Do not register staging files in the project or global KiCad tables.
+    return result;
+}
+
 LcscCommitResult CommitLcscImportToLibrary(
     const LcscFetchedComponent&  fetched,
     PartsDatabase&               db,
     const std::filesystem::path& user_lib_root,
     const LcscImportOptions&     opts)
 {
+    return CommitReviewedLcscImport(fetched, db, user_lib_root, opts, HeaderNumbering::RequireReview);
+}
+
+LcscCommitResult CommitReviewedLcscImport(const LcscFetchedComponent& fetched, PartsDatabase& db,
+                                          const std::filesystem::path& user_lib_root,
+                                          const LcscImportOptions& opts, HeaderNumbering numbering)
+{
+    // Serialize the final collision check and file writes from the dialog and browser queues.
+    static std::mutex importMutex;
+    std::lock_guard lock(importMutex);
     LcscCommitResult res;
     if (!fetched.ok)
     {
@@ -1676,25 +1911,108 @@ LcscCommitResult CommitLcscImportToLibrary(
         return res;
     }
 
+    if (fetched.value.empty() || fetched.lcsc_part.empty() || fetched.kicad_mod_text.empty())
+    {
+        res.error = "物料编号、参数值或封装为空，未写入库";
+        return res;
+    }
+    const bool useStandard = !IsHeaderPackage(fetched) && opts.reuse_existing_footprint && opts.override_fp_name.empty() &&
+        IsStandardSmallPassiveFootprint(fetched.category, fetched.standardized_fp) &&
+        fetched.footprint_exists_in_db && db.FindExactFootprint(fetched.existing_fp_id).has_value();
+    ImportPlan plan;
+    if (!useStandard)
+    {
+        plan = PlanLibraryImport(fetched, db, user_lib_root, opts, numbering);
+        if (!plan.error.empty()) { res.error = plan.error; return res; }
+    }
+    const auto& symbolText = useStandard ? fetched.kicad_sym_entry : plan.symbol;
+    const auto& footprintText = useStandard ? fetched.kicad_mod_text : plan.footprint;
+
     std::error_code ec;
     const std::filesystem::path symDir   = user_lib_root / "symbols";
     const std::filesystem::path fpDir    = user_lib_root / "footprints" / (std::string(kLxFpUser) + ".pretty");
     const std::filesystem::path m3dDir   = user_lib_root / "3dmodels" / "LX_3D_User.3dshapes";
     const std::filesystem::path photoDir = user_lib_root / "photos";
+    // A supplier part owns its own record. A matching MPN or a built-in C code is not ownership.
+    const std::string partId = "LCSC_" + fetched.lcsc_part + (plan.mapping.empty() ? "" : "_OE");
+    const auto current = db.FindPartCopy(partId);
+    if (current && (!opts.overwrite_existing_part || current->sync_source != "lcsc" ||
+                    current->lcsc_part != fetched.lcsc_part))
+    {
+        res.error = "器件编号已占用或未启用覆盖更新，原记录已保留";
+        return res;
+    }
+    const bool useReusedBuiltinSym =
+        fetched.reuse_builtin_symbol && !fetched.reused_symbol_lib_id.empty() && opts.override_sym_name.empty();
+    std::string symName = lixteen::util::SanitizeSafeFileStem(
+        opts.override_sym_name.empty() ? fetched.standardized_symbol_name : opts.override_sym_name, "LX_Component");
+    if (!plan.mapping.empty() && !symName.ends_with("_OE")) symName += "_OE";
+    const auto symLibPath = symDir / (std::string(kLxSymUser) + ".kicad_sym");
+    std::string symLibrary;
+    if (!useReusedBuiltinSym)
+    {
+        std::ifstream file(symLibPath, std::ios::binary);
+        if (file) symLibrary.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        else if (std::filesystem::exists(symLibPath, ec) || ec)
+        {
+            res.error = "无法读取现有用户符号库，未写入";
+            return res;
+        }
+        if (!symLibrary.empty() && (symLibrary.find("(kicad_symbol_lib") == std::string::npos ||
+                                    symLibrary.rfind(')') == std::string::npos))
+        {
+            res.error = "已有符号库文件无法解析，未覆盖原文件";
+            return res;
+        }
+        auto occupied = [&](const std::string& name) {
+            const auto id = std::string(kLxSymUser) + ":" + name;
+            if (current && current->symbol_lib_id == id) return false;
+            return symLibrary.find("(symbol \"" + name + "\"") != std::string::npos || db.FindSymbol(id) != nullptr;
+        };
+        if (occupied(symName))
+        {
+            const auto suffix = "_" + lixteen::util::SanitizeSafeFileStem(fetched.lcsc_part, "");
+            if (!opts.override_sym_name.empty() || symName.ends_with(suffix) || occupied(symName + suffix))
+            {
+                res.error = "同名符号已存在，请另取名称以保留原引脚映射";
+                return res;
+            }
+            symName += suffix;
+        }
+    }
     std::filesystem::create_directories(symDir, ec);
     std::filesystem::create_directories(fpDir, ec);
     std::filesystem::create_directories(m3dDir, ec);
     std::filesystem::create_directories(photoDir, ec);
 
     // 1. Footprint + 3D model:
-    //    - Reuse existing standard small passive footprint when matched & allowed.
-    //    - For ICs, connectors, modules, and special parts: save the 1:1 EasyEDA/LCSC official footprint directly into LX_FP_User.pretty!
+    // Standard passives retain their catalogue binding. Imported footprints require exact file parity.
     std::string finalFpid;
     std::string finalFpId;
-    const bool allowCommitReuse = opts.reuse_existing_footprint &&
-                                  (!opts.reuse_only_standard_small_fp ||
-                                   IsStandardSmallPassiveFootprint(fetched.category, fetched.standardized_fp));
-    if (fetched.footprint_exists_in_db && allowCommitReuse && !fetched.existing_fp_id.empty())
+    if (plan.reuse)
+    {
+        auto rec = *plan.reuse;
+        finalFpid = rec.kicad_fpid;
+        finalFpId = rec.footprint_id;
+        auto aliases = nlohmann::json::parse(rec.aliases_json, nullptr, false);
+        if (!aliases.is_array()) aliases = nlohmann::json::array();
+        for (const auto& alias : {fetched.raw_footprint_name, fetched.lcsc_part, fetched.mpn})
+        {
+            if (alias.empty() || std::find(aliases.begin(), aliases.end(), alias) != aliases.end()) continue;
+            aliases.push_back(alias);
+            rec.keywords += " " + alias;
+        }
+        const auto updated = aliases.dump();
+        if (rec.aliases_json != updated)
+        {
+            rec.aliases_json = updated;
+            if (!db.UpsertCustomFootprint(rec, &res.error)) return res;
+        }
+        res.saved_mod_path = rec.disk_mod_path;
+        res.saved_3d_path = rec.model_3d_path;
+        res.reused_existing_footprint = true;
+    }
+    else if (useStandard)
     {
         finalFpid                     = fetched.existing_fp_id;
         finalFpId                     = fetched.existing_fp_id;
@@ -1702,16 +2020,7 @@ LcscCommitResult CommitLcscImportToLibrary(
     }
     else
     {
-        std::string rawFpStem = !opts.override_fp_name.empty() ? opts.override_fp_name : fetched.standardized_fp.fp_name;
-        // Defensive anti-hijack guard: never overwrite a built-in generic footprint_id in SQLite with an LCSC IC footprint!
-        if (opts.override_fp_name.empty() && !fetched.lcsc_part.empty())
-        {
-            if (const auto* ex = db.FindFootprint(rawFpStem); ex && ex->source_kind == "builtin")
-            {
-                rawFpStem += "_" + fetched.lcsc_part;
-            }
-        }
-        const std::string fpStem    = lixteen::util::SanitizeSafeFileStem(rawFpStem, "LX_FP_Component");
+        const auto& fpStem = plan.stem;
         const std::string baseStem  = lixteen::util::SanitizeSafeFileStem(StripFootprintDensitySuffix(fpStem), "LX_FP_Component");
         finalFpId = fpStem;
         finalFpid = std::string(kLxFpUser) + ":" + fpStem;
@@ -1724,6 +2033,7 @@ LcscCommitResult CommitLcscImportToLibrary(
             {
                 res.saved_3d_path = stepPath;
             }
+            else { res.error = "STEP 模型写入失败，已停止导入"; return res; }
         }
         if (!fetched.model_3d_wrl_text.empty())
         {
@@ -1733,9 +2043,10 @@ LcscCommitResult CommitLcscImportToLibrary(
             {
                 if (res.saved_3d_path.empty()) res.saved_3d_path = wrlPath;
             }
+            else { res.error = "WRL 模型写入失败，已停止导入"; return res; }
         }
 
-        if (!fetched.kicad_mod_text.empty())
+        if (!footprintText.empty())
         {
             const std::filesystem::path modPath = fpDir / lixteen::util::PathFromUtf8(fpStem + ".kicad_mod");
             if (!lixteen::util::IsPathWithinDir(modPath, fpDir))
@@ -1743,24 +2054,7 @@ LcscCommitResult CommitLcscImportToLibrary(
                 res.error = "封装文件路径越界";
                 return res;
             }
-            std::string modText = fetched.kicad_mod_text;
-            if (const std::size_t fpHdrPos = modText.find("(footprint \""); fpHdrPos != std::string::npos)
-            {
-                const std::size_t qStart = fpHdrPos + 12;
-                std::size_t qEnd = qStart;
-                bool esc = false;
-                for (; qEnd < modText.size(); ++qEnd)
-                {
-                    if (esc) { esc = false; continue; }
-                    if (modText[qEnd] == '\\') { esc = true; continue; }
-                    if (modText[qEnd] == '"') break;
-                }
-                const std::string escapedFp = lixteen::util::EscapeSexprString(fpStem);
-                if (qEnd < modText.size() && modText.substr(qStart, qEnd - qStart) != escapedFp)
-                {
-                    modText.replace(qStart, qEnd - qStart, escapedFp);
-                }
-            }
+            const auto& modText = footprintText;
             if (!WriteBinaryFile(modPath, modText, &res.error)) return res;
             res.saved_mod_path = modPath;
 
@@ -1784,16 +2078,16 @@ LcscCommitResult CommitLcscImportToLibrary(
             fpRec.source_kind       = "lcsc";
             fpRec.disk_mod_path     = modPath;
             fpRec.model_3d_path     = res.saved_3d_path;
-            fpRec.keywords          = Lower(fpStem + " " + fetched.raw_footprint_name + " " + fetched.lcsc_part);
+            fpRec.keywords = Lower(fpStem + " " + fetched.raw_footprint_name + " " + fetched.lcsc_part + " " + fetched.mpn);
             fpRec.description       = fetched.raw_footprint_name.empty() ? fpStem : fetched.raw_footprint_name;
             if (!fetched.raw_footprint_name.empty())
             {
-                fpRec.aliases_json = nlohmann::json::array({fetched.raw_footprint_name}).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                fpRec.aliases_json = nlohmann::json::array({fetched.raw_footprint_name, fetched.lcsc_part, fetched.mpn}).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             }
             const auto fpLrc = AuditLibraryItemLrc({}, modText, fpStem, fpRec.package_family, res.saved_3d_path, "lcsc");
             fpRec.verify_status = (fpLrc.error_count > 0) ? "error" : "unverified";
             fpRec.verified_note = fpLrc.summary;
-            (void)db.UpsertCustomFootprint(fpRec, nullptr);
+            if (!db.UpsertCustomFootprint(fpRec, &res.error)) return res;
         }
     }
 
@@ -1821,19 +2115,9 @@ LcscCommitResult CommitLcscImportToLibrary(
     //    - Standard passives / verified discretes / crystals / tactile switches REUSE canonical built-in LX_SYM_* symbols
     //      directly (never polluting LX_SYM_User.kicad_sym with yellow rectangular IC boxes!).
     //    - Complex ICs / custom symbols upsert into LX_SYM_User.kicad_sym cleanly without duplicates.
-    const bool useReusedBuiltinSym =
-        fetched.reuse_builtin_symbol && !fetched.reused_symbol_lib_id.empty() && opts.override_sym_name.empty();
-    const std::string symName = lixteen::util::SanitizeSafeFileStem(
-        !opts.override_sym_name.empty() ? opts.override_sym_name : fetched.standardized_symbol_name,
-        "LX_Component");
-    const std::filesystem::path symLibPath = symDir / (std::string(kLxSymUser) + ".kicad_sym");
-    if (!useReusedBuiltinSym && !fetched.kicad_sym_entry.empty())
+    if (!useReusedBuiltinSym && !symbolText.empty())
     {
-        std::string existing;
-        {
-            std::ifstream ifs(symLibPath, std::ios::binary);
-            if (ifs.is_open()) existing.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        }
+        auto& existing = symLibrary;
         if (existing.find("(kicad_symbol_lib") == std::string::npos)
         {
             existing = "(kicad_symbol_lib\n\t(version 20251024)\n\t(generator \"lixteen_lcsc_importer\")\n\t(generator_version \"10.0\")\n)\n";
@@ -1873,7 +2157,7 @@ LcscCommitResult CommitLcscImportToLibrary(
             res.error = "目标符号库格式无效，无法追加符号: " + PathToUtf8(symLibPath);
             return res;
         }
-        std::string symEntry = fetched.kicad_sym_entry;
+        std::string symEntry = symbolText;
         if (const std::size_t hdrPos = symEntry.find("(symbol \""); hdrPos != std::string::npos)
         {
             const std::size_t qStart = hdrPos + 9;
@@ -1969,21 +2253,16 @@ LcscCommitResult CommitLcscImportToLibrary(
                 const auto symLrc = AuditLibraryItemLrc(symEntry, {}, {}, pCat, {}, "lcsc");
                 symRec.verify_status = (symLrc.error_count > 0) ? "error" : "unverified";
                 symRec.verified_note = symLrc.summary;
-                (void)db.UpsertGlobalSymbol(symRec, nullptr);
+                if (!db.UpsertGlobalSymbol(symRec, &res.error)) return res;
             }
+            else return res;
         }
     }
 
     // 4. Upsert PartRecord into SQLite PartsDatabase
-    if (fetched.part_exists_in_db && !opts.overwrite_existing_part)
-    {
-        res.error = "器件库中已存在同料号或同型号器件 (" + fetched.existing_part_id + ")，未启用覆盖更新";
-        return res;
-    }
+    // A remapped header is a new part, never overwrite the original supplier mapping.
     PartRecord pr;
-    pr.part_id              = fetched.part_exists_in_db && opts.overwrite_existing_part && !fetched.existing_part_id.empty()
-                                  ? fetched.existing_part_id
-                                  : ("LCSC_" + (!fetched.lcsc_part.empty() ? fetched.lcsc_part : symName));
+    pr.part_id              = partId;
     pr.category             = fetched.category;
     pr.title                = !fetched.title.empty() ? fetched.title : (fetched.mpn + " (" + fetched.standardized_fp.base_fp_name + ")");
     pr.symbol_lib_id        = useReusedBuiltinSym ? fetched.reused_symbol_lib_id : (std::string(kLxSymUser) + ":" + symName);
@@ -1995,7 +2274,8 @@ LcscCommitResult CommitLcscImportToLibrary(
     pr.manufacturer         = fetched.manufacturer;
     pr.lcsc_part            = fetched.lcsc_part;
     pr.jlcpcb_class         = fetched.jlcpcb_class;
-    pr.specs                = fetched.specs;
+    pr.specs = fetched.specs;
+    if (!plan.mapping.empty()) pr.specs += " | 原脚号→新脚号 " + plan.mapping;
     pr.datasheet_url        = fetched.datasheet_url;
     pr.keywords             = Lower(pr.mpn + " " + pr.lcsc_part + " " + pr.manufacturer + " " + pr.package_code + " " + fetched.raw_footprint_name + " lcsc 立创");
     pr.is_user_custom       = true;
@@ -2015,11 +2295,21 @@ LcscCommitResult CommitLcscImportToLibrary(
         }).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
 
+    if (useStandard && (!fetched.model_3d_step_text.empty() || !fetched.model_3d_wrl_text.empty()))
+    {
+        // A shared passive land pattern does not imply the same 3D body.
+        if (const auto lands=db.FindExactFootprint(finalFpId))
+        {
+            const auto original=CacheImportedModel(pr,*lands,fetched);
+            if (!original.file.empty()) res.saved_3d_path=original.file;
+        }
+    }
+
     // Mandatory deterministic LRC gate on EVERY newly imported LCSC component (never blindly "verified"!)
     {
         const auto partLrc = AuditLibraryItemLrc(
-            fetched.kicad_sym_entry,
-            fetched.kicad_mod_text,
+            symbolText,
+            footprintText,
             finalFpId,
             pr.category,
             res.saved_3d_path,
@@ -2027,6 +2317,15 @@ LcscCommitResult CommitLcscImportToLibrary(
         const bool missingFp = pr.footprint_id.empty();
         pr.verify_status = (partLrc.error_count > 0 || missingFp) ? "error" : "unverified";
         pr.verified_note = missingFp ? "缺少 PCB 封装，请先绑定封装并完成 LRC 核查" : partLrc.summary;
+        if (fetched.model_3d_step_text.find("VL_DRAWING_") != std::string::npos)
+            pr.verified_note += " · 使用按图重建的装配模型";
+        if (!useStandard && res.saved_3d_path.empty())
+            pr.verified_note += " · 未取得 3D 模型";
+        for (const auto& issue : partLrc.issues)
+            if (issue.severity != LrcSeverity::Info) pr.verified_note += " · " + issue.message;
+        if (!plan.electrical_note.empty()) pr.verified_note += " · " + plan.electrical_note;
+        if (!plan.drill_note.empty()) pr.verified_note += " · " + plan.drill_note;
+        if (!plan.mapping.empty()) pr.verified_note += " · 原脚号→新脚号 " + plan.mapping;
     }
 
     if (!db.UpsertCustomPart(pr, &res.error))

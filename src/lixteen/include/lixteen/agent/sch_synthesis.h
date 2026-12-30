@@ -115,12 +115,24 @@ std::string SynthesizeKiCadSymbolEntry(
     double* out_body_w_mm = nullptr,
     double* out_body_h_mm = nullptr);
 
+// Used only for byte-exact upgrades of untouched stock entries.
+enum class StockSymbolLayout { Current, V9, V10, V11 };
+std::string PreviousStockSymbolEntry(const SynthSymbolSpec& spec, StockSymbolLayout layout);
+inline std::string PreviousStockSymbolEntry(const SynthSymbolSpec& spec, bool version10 = false)
+{
+    return PreviousStockSymbolEntry(spec, version10 ? StockSymbolLayout::V10 : StockSymbolLayout::V9);
+}
+
 bool UpsertSymbolsIntoKiCadSymLib(
     const std::filesystem::path& sym_lib_path,
     const std::vector<SynthSymbolSpec>& specs,
     std::string* out_error = nullptr);
 
 bool TryInferFootprintSpecFromName(std::string_view fp_name, SynthFootprintSpec& out_spec);
+
+std::string StockFootprintVrml(const SynthFootprintSpec& spec);
+bool MatchesPreviousStockVrml(const SynthFootprintSpec& spec, std::string_view original);
+bool MatchesPreviousStockChip(const SynthFootprintSpec& spec, std::string_view uri, std::string_view original);
 
 std::string SynthesizeKiCadFootprintMod(
     const SynthFootprintSpec& spec,

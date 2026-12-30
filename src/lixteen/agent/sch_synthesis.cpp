@@ -1,4 +1,6 @@
 #include "lixteen/agent/sch_synthesis.h"
+#include "lixteen/library/stock_single_header.h"
+#include "lixteen/library/symbol_defaults.h"
 #include "agent/sch_synthesis_internal.h"
 #include "lixteen/util/sexpr.h"
 #include "lixteen/util/str.h"
@@ -46,7 +48,7 @@ void EmitPinLine(std::vector<std::string>& lines,
                  const std::string& elec_type,
                  double x_mm, double y_mm, int lib_angle_deg, double len_mm,
                  const std::string& name, const std::string& number,
-                 bool hide_pin = false)
+                 bool hide_pin = false, double name_size_mm = 1.05)
 {
     std::ostringstream ss;
     ss << "\t\t\t(pin " << elec_type << " line (at "
@@ -58,7 +60,8 @@ void EmitPinLine(std::vector<std::string>& lines,
     }
     lines.push_back(ss.str());
     lines.push_back("\t\t\t\t(name \"" + EscapeSexprString(name) +
-                    "\" (effects (font (size 1.05 1.05))))");
+                    "\" (effects (font (size " + FormatCoordMm(name_size_mm) + " " +
+                    FormatCoordMm(name_size_mm) + "))))");
     lines.push_back("\t\t\t\t(number \"" + EscapeSexprString(number) +
                     "\" (effects (font (size 0.86 0.86))))");
     lines.push_back("\t\t\t)");
@@ -422,7 +425,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .archetype         = "resistor",
             .reference_prefix  = "R",
             .default_value     = "10k",
-            .default_footprint = "R_0603",
+            .default_footprint = "",
             .description       = "Standard resistor",
             .pins              = {
                 {"1", "~", "passive", "left"},
@@ -438,7 +441,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .archetype         = "capacitor",
             .reference_prefix  = "C",
             .default_value     = "100nF",
-            .default_footprint = "C_0603",
+            .default_footprint = "",
             .description       = "Unpolarized capacitor",
             .pins              = {
                 {"1", "~", "passive", "left"},
@@ -487,7 +490,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .archetype         = "inductor",
             .reference_prefix  = "L",
             .default_value     = "10uH",
-            .default_footprint = "L_0805",
+            .default_footprint = "",
             .description       = "Inductor",
             .pins              = {
                 {"1", "~", "passive", "left"},
@@ -864,7 +867,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .archetype         = "ic",
             .reference_prefix  = "U",
             .default_value     = "W25Q32JVSSIQ",
-            .default_footprint = "LX_FP_IC_Dual:SOIC-8_3.9x4.9_P1.27",
+            .default_footprint = "LX_FP_IC_Dual:SOIC-8W_5.3x5.3_P1.27_208mil",
             .description       = "32Mbit SPI/QSPI NOR Flash Memory (SOIC-8)",
             .pins              = {
                 {"1", "~{CS}", "input", "left"},
@@ -956,7 +959,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
         };
         return true;
     }
-    if (low == "ch32v003f4u6" || low == "ch32v003_qfn20")
+    if (low == "ch32v003f4u6" || low == "ch32v003_qfn20" || low == "ch32v003f4u6_qfn20")
     {
         out_spec = {
             .name              = "CH32V003F4U6_QFN20",
@@ -1084,7 +1087,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .archetype         = "ic",
             .reference_prefix  = "U",
             .default_value     = "TP4056",
-            .default_footprint = "LX_FP_IC_Dual:SOIC-8_3.9x4.9_P1.27",
+            .default_footprint = "LX_FP_IC_Dual:ESOP-8_3.9x4.9_P1.27_TP4056",
             .description       = "1A Linear Li-Ion Battery Charger (Functional Topology)",
             .pins              = {
                 {"4", "VCC", "power_in", "left", 1},
@@ -1406,9 +1409,9 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .name              = "MCU_Generic_16",
             .archetype         = "ic",
             .reference_prefix  = "U",
-            .default_value     = "MCU_QFN16",
-            .default_footprint = "QFN-16",
-            .description       = "Generic 16-pin Microcontroller",
+            .default_value     = "MCU_Generic_16",
+            .default_footprint = "",
+            .description       = "示例 MCU，仅供绘图。引脚为示意，使用前请换成实际型号。",
             .pins              = {
                 {"1", "VDD", "power_in", "top"},
                 {"2", "NRST", "input", "left"},
@@ -1545,26 +1548,24 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
     if (low.rfind("conn_01x", 0) == 0 && low.size() >= 10)
     {
         int n = 0;
-        if (TryParseTrailingInt(std::string_view(low).substr(8), n) && n >= 2 && n <= 16)
+        const auto& headers = library::stock::SingleHeaders();
+        if (TryParseTrailingInt(std::string_view(low).substr(8), n) &&
+            n >= headers.front().pins && n <= headers.back().pins)
         {
-            char name_buf[32] = {};
-            std::snprintf(name_buf, sizeof(name_buf), "Conn_01x%02d", n);
-            char fp_buf[48] = {};
-            std::snprintf(fp_buf, sizeof(fp_buf), "PinHeader_1x%02d_P2.54mm_Vertical", n);
-
+            const auto& header = headers[n - headers.front().pins];
             out_spec = {
-                .name              = name_buf,
+                .name              = header.symbol,
                 .archetype         = "connector",
                 .reference_prefix  = "J",
-                .default_value     = name_buf,
-                .default_footprint = fp_buf,
+                .default_value     = header.symbol,
+                .default_footprint = header.templateId,
                 .description       = "Generic single-row connector",
             };
             for (int i = 1; i <= n; ++i)
             {
                 out_spec.pins.push_back({
                     std::to_string(i),
-                    "Pin_" + std::to_string(i),
+                    std::to_string(i),
                     "passive",
                     "left",
                 });
@@ -1579,7 +1580,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
             .archetype         = "connector",
             .reference_prefix  = "J",
             .default_value     = "USB_C_Power",
-            .default_footprint = "USB_C_Receptacle_PowerOnly",
+            .default_footprint = "LX_FP_Conn:USB_C_6P_HRO_31_M_17",
             .description       = "USB-C power receptacle",
             .pins              = {
                 {"1", "VBUS", "passive", "right"},
@@ -1597,7 +1598,7 @@ bool TryBuildBuiltinSymbolSpec(std::string_view name_or_id, SynthSymbolSpec& out
 
 std::vector<std::string> ListBuiltinSymbolTemplates()
 {
-    return {
+    std::vector<std::string> items = {
         "R",
         "C",
         "L",
@@ -1636,11 +1637,6 @@ std::vector<std::string> ListBuiltinSymbolTemplates()
         "STM32F407VET6_LQFP100",
         "ESP32-S3-WROOM-1",
         "RP2040_QFN56",
-        "Conn_01x02",
-        "Conn_01x03",
-        "Conn_01x04",
-        "Conn_01x06",
-        "Conn_01x08",
         "USB_C_Power",
         "SW_Push",
         "SW_Push_4Pin",
@@ -1655,11 +1651,13 @@ std::vector<std::string> ListBuiltinSymbolTemplates()
         "VBAT",
         "PWR_FLAG",
     };
+    for (const auto& row : library::stock::SingleHeaders()) items.push_back(row.symbol);
+    return items;
 }
 
 std::vector<std::string> ListBuiltinFootprintTemplates()
 {
-    return {
+    std::vector<std::string> items = {
         "R_0201",
         "C_0201",
         "R_0402",
@@ -1710,26 +1708,26 @@ std::vector<std::string> ListBuiltinFootprintTemplates()
         "BGA-144",
         "BGA-196",
         "BGA-256",
-        "PinHeader_1x02_P2.54mm_Vertical",
-        "PinHeader_1x03_P2.54mm_Vertical",
-        "PinHeader_1x04_P2.54mm_Vertical",
-        "PinHeader_1x06_P2.54mm_Vertical",
-        "PinHeader_1x08_P2.54mm_Vertical",
         "USB_C_Receptacle_PowerOnly",
         "MountingHole_2.2mm",
         "MountingHole_2.7mm",
         "MountingHole_3.2mm",
     };
+    for (const auto& row : library::stock::SingleHeaders()) items.push_back(row.templateId);
+    return items;
 }
 
-std::string SynthesizeKiCadSymbolEntry(
-    const SynthSymbolSpec& spec,
+using StockLayout = StockSymbolLayout;
+
+static std::string RenderSymbolEntry(
+    const SynthSymbolSpec& spec, StockLayout layout,
     std::vector<SynthSymbolPinInfo>* out_pins,
     double* out_body_w_mm,
     double* out_body_h_mm)
 {
     if (out_pins) out_pins->clear();
 
+    const bool previous = layout == StockLayout::V9 || layout == StockLayout::V10;
     const std::string item_name = StripLibPrefix(spec.name.empty() ? "CustomPart" : spec.name);
     const std::string arch      = ToLowerAscii(spec.archetype.empty() ? "ic" : spec.archetype);
     const std::string ref_pfx =
@@ -2370,7 +2368,7 @@ std::string SynthesizeKiCadSymbolEntry(
                 "\t\t\t(text \"" + EscapeSexprString(uTitle) + "\" (at 0 " + FormatCoordMm(half_h - kHeaderBandMm * 0.5) +
                 " 0) (effects (font (size 1.05 1.05) bold)))");
 
-            const double pin_len = 2.0 * kSchGrid100MilMm;
+            const double pin_len = previous ? 5.08 : library::kDefaultPinLengthMm;
             // First pin row snapped cleanly onto 100-mil grid strictly below header divider
             const double firstPinY = std::floor((headerLineY - topPinGapMm) / kSchGrid100MilMm) * kSchGrid100MilMm;
 
@@ -2508,16 +2506,68 @@ std::string SynthesizeKiCadSymbolEntry(
             half_w_mm = std::ceil(half_w_mm / kSchGrid100MilMm) * kSchGrid100MilMm;
         }
 
+        // Only generic passive headers use the inside-name slot for their contact IDs.
+        const bool genericContacts = arch == "connector" && !has_tb_pins && !spec.pins.empty() &&
+                std::all_of(spec.pins.begin(), spec.pins.end(), [](const auto& p) {
+                    return !p.number.empty() && (p.name == "Pin_" + p.number || p.name == p.number) &&
+                           NormalizePinElectricalType(p.electrical_type) == "passive";
+                });
+        const bool plainHeader = genericContacts && left_pins.size() == right_pins.size();
+        const bool singleRow = genericContacts && layout == StockLayout::Current &&
+                (left_pins.empty() != right_pins.empty());
+        if (plainHeader || singleRow)
+        {
+            // Keep the existing single-row frame and electrical endpoints.
+            if (plainHeader)
+                half_w_mm = kSchGrid100MilMm;
+            hide_pin_names = previous;
+            hide_pin_nums = !previous;
+            if (!previous)
+            {
+                // Use the native inside-name slot, leaving the electrical pad ID untouched.
+                pin_offset = spec.pins.size() >= 100 ? 0.5 : 0.8;
+                std::map<std::string, SynthPinSpec> byNumber;
+                for (auto* side : {&left_pins, &right_pins})
+                {
+                    for (auto& p : *side)
+                    {
+                        p.name = p.number;
+                        byNumber.emplace(p.number, p);
+                    }
+                }
+                // Only reorder a complete 1..N set. Keep non-standard IDs on their own sides.
+                bool sequential = byNumber.size() == spec.pins.size();
+                for (size_t i = 1; sequential && i <= spec.pins.size(); ++i)
+                    sequential = byNumber.contains(std::to_string(i));
+                if (sequential && singleRow)
+                {
+                    auto& pins = left_pins.empty() ? right_pins : left_pins;
+                    for (size_t i = 0; i < pins.size(); ++i)
+                        pins[i] = byNumber.at(std::to_string(i + 1));
+                }
+                else if (sequential)
+                {
+                    for (size_t i = 0; i < left_pins.size(); ++i)
+                    {
+                        left_pins[i] = byNumber.at(std::to_string(2 * i + 1));
+                        right_pins[i] = byNumber.at(std::to_string(2 * i + 2));
+                    }
+                }
+            }
+        }
         body_w = half_w_mm * 2.0;
         body_h = half_h_mm * 2.0;
 
         unit_0_1_lines.push_back(
             "\t\t\t(rectangle (start " + FormatCoordMm(-half_w_mm) + " " + FormatCoordMm(half_h_mm) +
             ") (end " + FormatCoordMm(half_w_mm) + " " + FormatCoordMm(-half_h_mm) +
-            ") (stroke (width 0.254) (type default)) (fill (type background)))");
+            ") (stroke (width " + (plainHeader ? "0.18" : "0.254") +
+            ") (type default)) (fill (type background)))");
 
         const bool is_conn_arch = (arch == "connector" || arch == "usb_c_power");
-        if (is_conn_arch)
+        // Only the historical templates draw a rail and circles through the pin names.
+        const bool legacyContacts = previous && is_conn_arch && !plainHeader;
+        if (legacyContacts)
         {
             if (!left_pins.empty())
             {
@@ -2532,7 +2582,7 @@ std::string SynthesizeKiCadSymbolEntry(
                                       half_w_mm - 0.762, -half_h_mm, 0.15);
             }
         }
-        else if (spec.pins.size() >= 4)
+        else if (!is_conn_arch && spec.pins.size() >= 4)
         {
             unit_0_1_lines.push_back(
                 "\t\t\t(circle (center " + FormatCoordMm(-half_w_mm + 0.75) + " " +
@@ -2540,8 +2590,25 @@ std::string SynthesizeKiCadSymbolEntry(
                 ") (radius 0.30) (stroke (width 0.15) (type solid)) (fill (type outline)))");
         }
 
-        const double pin_len_mm =
-            (!is_conn_arch && spec.pins.size() >= 8) ? (2.0 * kSchGrid100MilMm) : kSchGrid100MilMm;
+        // The historical lengths are used only for exact stock matching on upgrades.
+        const bool oldLongLead = plainHeader || (!is_conn_arch && spec.pins.size() >= 8) ||
+            (layout == StockLayout::V10 && (is_conn_arch || arch == "ic" || ref_pfx == "U" || ref_pfx == "J"));
+        const double pin_len_mm = previous && oldLongLead ? 5.08 : library::kDefaultPinLengthMm;
+
+        const double pinTextSize = (plainHeader || singleRow) && !previous && spec.pins.size() >= 100 ? 0.76 : 1.05;
+        auto legacyContact = [&](double sign, double y, bool first) {
+            const double x = sign * 1.27;
+            EmitSingleGridSegment(unit_0_1_lines, "polyline", sign * half_w_mm, y,
+                                  x + sign * 0.36, y, 0.15);
+            if (first)
+                unit_0_1_lines.push_back("\t\t\t(rectangle (start " + FormatCoordMm(x - 0.35) +
+                    " " + FormatCoordMm(y + 0.35) + ") (end " + FormatCoordMm(x + 0.35) +
+                    " " + FormatCoordMm(y - 0.35) +
+                    ") (stroke (width 0.15) (type solid)) (fill (type outline)))");
+            else
+                unit_0_1_lines.push_back("\t\t\t(circle (center " + FormatCoordMm(x) + " " +
+                    FormatCoordMm(y) + ") (radius 0.36) (stroke (width 0.15) (type solid)) (fill (type none)))");
+        };
 
         auto emit_side_list = [&](const std::vector<SynthPinSpec>& list, const std::string& side)
         {
@@ -2557,8 +2624,9 @@ std::string SynthesizeKiCadSymbolEntry(
                 {
                     const double x_tip = -(half_w_mm + pin_len_mm);
                     const double y_lib = SnapToGrid50MilMm(idx_off);
-                    EmitPinLine(unit_1_1_lines, et, x_tip, y_lib, 0, pin_len_mm, p.name, p.number);
-                    if (is_conn_arch)
+                    EmitPinLine(unit_1_1_lines, et, x_tip, y_lib, 0, pin_len_mm, p.name, p.number, false, pinTextSize);
+                    if (plainHeader && previous) legacyContact(-1, y_lib, p.number == "1");
+                    else if (legacyContacts)
                     {
                         unit_0_1_lines.push_back(
                             "\t\t\t(circle (center " + FormatCoordMm(-half_w_mm + 0.38) + " " +
@@ -2571,8 +2639,9 @@ std::string SynthesizeKiCadSymbolEntry(
                 {
                     const double x_tip = (half_w_mm + pin_len_mm);
                     const double y_lib = SnapToGrid50MilMm(idx_off);
-                    EmitPinLine(unit_1_1_lines, et, x_tip, y_lib, 180, pin_len_mm, p.name, p.number);
-                    if (is_conn_arch)
+                    EmitPinLine(unit_1_1_lines, et, x_tip, y_lib, 180, pin_len_mm, p.name, p.number, false, pinTextSize);
+                    if (plainHeader && previous) legacyContact(1, y_lib, p.number == "1");
+                    else if (legacyContacts)
                     {
                         unit_0_1_lines.push_back(
                             "\t\t\t(circle (center " + FormatCoordMm(half_w_mm - 0.38) + " " +
@@ -2646,10 +2715,13 @@ std::string SynthesizeKiCadSymbolEntry(
         }
         ss << ")";
     }
-    ss << "\n\t\t(exclude_from_sim no)\n"
-       << "\t\t(in_bom " << (is_power_sym ? "no" : "yes") << ")\n"
-       << "\t\t(on_board " << (is_power_sym ? "no" : "yes") << ")\n"
-       << "\t\t(in_pos_files " << (is_power_sym ? "no" : "yes") << ")\n"
+    const bool example = item_name == "MCU_Generic_16" && spec.default_footprint.empty() &&
+                         def_val == "MCU_Generic_16";
+    const bool virtualOnly = is_power_sym || example;
+    ss << "\n\t\t(exclude_from_sim " << (example ? "yes" : "no") << ")\n"
+       << "\t\t(in_bom " << (virtualOnly ? "no" : "yes") << ")\n"
+       << "\t\t(on_board " << (virtualOnly ? "no" : "yes") << ")\n"
+       << "\t\t(in_pos_files " << (virtualOnly ? "no" : "yes") << ")\n"
        << "\t\t(duplicate_pin_numbers_are_jumpers no)\n";
 
     ss << "\t\t(property \"Reference\" \"" << EscapeSexprString(ref_pfx) << "\" (at "
@@ -2721,6 +2793,26 @@ std::string SynthesizeKiCadSymbolEntry(
     ss << "\t\t(embedded_fonts no)\n";
     ss << "\t)";
     return ss.str();
+}
+
+std::string SynthesizeKiCadSymbolEntry(const SynthSymbolSpec& spec,
+                                       std::vector<SynthSymbolPinInfo>* pins,
+                                       double* width, double* height)
+{
+    return RenderSymbolEntry(spec, StockLayout::Current, pins, width, height);
+}
+
+std::string PreviousStockSymbolEntry(const SynthSymbolSpec& spec, StockSymbolLayout layout)
+{
+    if (layout != StockLayout::Current && spec.name.starts_with("Conn_01x"))
+    {
+        auto legacy = spec;
+        for (auto& pin : legacy.pins)
+            if (pin.name == pin.number)
+                pin.name = "Pin_" + pin.number;
+        return RenderSymbolEntry(legacy, layout, nullptr, nullptr, nullptr);
+    }
+    return RenderSymbolEntry(spec, layout, nullptr, nullptr, nullptr);
 }
 
 bool UpsertSymbolsIntoKiCadSymLib(

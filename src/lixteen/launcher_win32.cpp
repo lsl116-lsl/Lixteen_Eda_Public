@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include "include/lixteen/workbench/user_cache_home.h"
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -1169,7 +1170,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int nShowCmd)
     }
     if (!HasNonEmptyEnvVar(L"KICAD_CACHE_HOME") && !localAppData.empty())
     {
-        const std::wstring lixteenCacheHome = localAppData + L"\\LixteenEDA\\cache";
+        const auto lixteenCacheHome = lixteen::workbench::UserCacheHome(
+            GetEnvStr(L"KICAD_CONFIG_HOME"), localAppData);
         ::SetEnvironmentVariableW(L"KICAD_CACHE_HOME", lixteenCacheHome.c_str());
     }
     if (!HasNonEmptyEnvVar(L"KICAD_DOCUMENTS_HOME"))

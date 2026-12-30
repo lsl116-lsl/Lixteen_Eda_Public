@@ -78,6 +78,8 @@
 #include <progress_reporter.h>
 #include <magic_enum.hpp>
 #include <thread_pool.h>
+#include <iomanip>
+#include <sstream>
 
 
 constexpr double BOLD_FACTOR = 1.75;    // CSS font-weight-normal is 400; bold is 700
@@ -616,6 +618,13 @@ void ALTIUM_PCB::Parse( const ALTIUM_PCB_COMPOUND_FILE&                  altiumP
         }
     }
 
+    // Only classify real component footprints after pad conversion is complete.
+    for( FOOTPRINT* fp : m_components )
+    {
+        if( !( fp->GetAttributes() & ( FP_SMD | FP_THROUGH_HOLE ) ) )
+            fp->SetAttributes( fp->GetAttributes() | fp->GetLikelyAttribute() );
+    }
+
     // Rebuild interactive length-tuning meanders from the SmartUnions definitions now that all
     // copper that the unions reference has been created and added to the board.
     HelperCreateTuningPatterns();
@@ -946,6 +955,9 @@ FOOTPRINT* ALTIUM_PCB::ParseFootprint( ALTIUM_PCB_COMPOUND_FILE& altiumLibFile,
         THROW_IO_ERROR( wxString::Format( wxT( "%s stream is not fully parsed" ),
                                           FormatPath( streamName ) ) );
     }
+
+    if( !( footprint->GetAttributes() & ( FP_SMD | FP_THROUGH_HOLE ) ) )
+        footprint->SetAttributes( footprint->GetAttributes() | footprint->GetLikelyAttribute() );
 
     return footprint.release();
 }
@@ -1877,6 +1889,138 @@ double normalizeAngleDegrees( double Angle, double aMin, double aMax )
 }
 
 
+// KiCad's VRML loader uses 0.1 inch per coordinate. Keep the board-local
+// transform in the mesh, so placement, bottom flip and rotation happen once.
+static bool addExtrusion( FOOTPRINT& fp, const ACOMPONENTBODY6& body )
+{
+    if( body.outline.size() < 3 || body.overall_height <= body.standoff_height
+        || ( body.body_projection == 1 ) != fp.IsFlipped()
+        || ( body.body_projection != 0 && body.body_projection != 1 )
+        || !std::isfinite( body.body_opacity_3d ) )
+        return false;
+
+    SHAPE_LINE_CHAIN ring;
+
+    for( const VECTOR2I& p : body.outline )
+    {
+        VECTOR2D local = VECTOR2D( p ) - VECTOR2D( fp.GetPosition() );
+
+        if( local.EuclideanNorm() > 1e9 )
+            return false;
+
+        RotatePoint( local, -fp.GetOrientation() );
+
+        if( !fp.IsFlipped() )
+            local.y = -local.y;
+
+        ring.Append( VECTOR2I( local ) );
+    }
+
+    ring.SetClosed( true );
+    ring.Simplify();
+
+    if( ring.PointCount() < 3 || ring.SelfIntersecting() || ring.Area() == 0 )
+        return false;
+
+    // Keep the side faces counterclockwise, independent of source winding.
+    if( ring.Area( false ) < 0 )
+        ring = ring.Reverse();
+
+    SHAPE_POLY_SET solid;
+    solid.AddOutline( ring );
+    solid.CacheTriangulation( false );
+
+    std::ostringstream out;
+    out.imbue( std::locale::classic() );
+    out << std::setprecision( 12 ) << "#VRML V2.0 utf8\nShape { appearance Appearance { material Material { diffuseColor ";
+
+    for( int shift : { 0, 8, 16 } )
+        out << ( ( body.body_color_3d >> shift ) & 255 ) / 255.0 << ' ';
+
+    out << "} } geometry IndexedFaceSet { coord Coordinate { point [\n";
+    const int n = ring.PointCount();
+    std::map<std::pair<int, int>, int> index;
+
+    for( int z : { body.standoff_height, body.overall_height } )
+    {
+        for( int i = 0; i < n; ++i )
+        {
+            const VECTOR2I& p = ring.CPoint( i );
+            index[{ p.x, p.y }] = i;
+            out << pcbIUScale.IUTomm( p.x ) / 2.54 << ' ' << pcbIUScale.IUTomm( p.y ) / 2.54
+                << ' ' << pcbIUScale.IUTomm( z ) / 2.54 << ",\n";
+        }
+    }
+
+    out << "] } coordIndex [\n";
+    int triangles = 0;
+
+    for( unsigned k = 0; k < solid.TriangulatedPolyCount(); ++k )
+    {
+        const auto* mesh = solid.TriangulatedPolygon( k );
+
+        for( size_t j = 0; j < mesh->GetTriangleCount(); ++j )
+        {
+            VECTOR2I a, b, c;
+            mesh->GetTriangle( j, a, b, c );
+
+            if( ( b - a ).Cross( c - a ) < 0 )
+                std::swap( b, c );
+
+            const auto ia = index.find( { a.x, a.y } );
+            const auto ib = index.find( { b.x, b.y } );
+            const auto ic = index.find( { c.x, c.y } );
+
+            if( ia == index.end() || ib == index.end() || ic == index.end() )
+                return false;
+
+            out << ia->second + n << ", " << ib->second + n << ", " << ic->second + n << ", -1,\n"
+                << ic->second << ", " << ib->second << ", " << ia->second << ", -1,\n";
+
+            ++triangles;
+        }
+    }
+
+    if( triangles != n - 2 )
+        return false;
+
+    for( int i = 0; i < n; ++i )
+    {
+        int j = ( i + 1 ) % n;
+        out << i << ", " << j << ", " << j+n << ", " << i+n << ", -1,\n";
+    }
+
+    out << "] } }\n";
+    auto file = std::make_shared<EMBEDDED_FILES::EMBEDDED_FILE>();
+    file->type = EMBEDDED_FILES::EMBEDDED_FILE::FILE_TYPE::MODEL;
+    const std::string text = out.str();
+    file->decompressedData.assign( text.begin(), text.end() );
+
+    if( EMBEDDED_FILES::CompressAndEncode( *file ) != EMBEDDED_FILES::RETURN_CODE::OK )
+        return false;
+
+    file->name = wxS( "AD_Extrusion_" ) + wxString::FromUTF8( file->data_hash ) + wxS( ".wrl" );
+    fp.GetEmbeddedFiles()->AddFile( file );
+    FP_3DMODEL settings;
+    settings.m_Filename = fp.GetEmbeddedFiles()->GetEmbeddedFileLink( *file );
+    settings.m_Opacity = std::clamp( body.body_opacity_3d, 0.0, 1.0 );
+    fp.Models().push_back( settings );
+    return true;
+}
+
+
+static void importNativeBody( FOOTPRINT& fp, const ACOMPONENTBODY6& body, REPORTER* reporter )
+{
+    if( body.modelType == 0 && addExtrusion( fp, body ) )
+        return;
+
+    if( reporter )
+        reporter->Report( wxString::Format( _( "Unconverted Altium 3D body for '%s' (type %d, ID %s)." ),
+                                           fp.GetReference(), body.modelType, body.modelId ),
+                          RPT_SEVERITY_WARNING );
+}
+
+
 void ALTIUM_PCB::ConvertComponentBody6ToFootprintItem( const ALTIUM_PCB_COMPOUND_FILE& aAltiumPcbFile,
                                                        FOOTPRINT* aFootprint,
                                                        const ACOMPONENTBODY6& aElem )
@@ -1885,7 +2029,10 @@ void ALTIUM_PCB::ConvertComponentBody6ToFootprintItem( const ALTIUM_PCB_COMPOUND
         m_progressReporter->Report( _( "Loading component 3D models..." ) );
 
     if( !aElem.modelIsEmbedded )
+    {
+        importNativeBody( *aFootprint, aElem, m_reporter );
         return;
+    }
 
     auto model = aAltiumPcbFile.GetLibModel( aElem.modelId );
 
@@ -2011,7 +2158,10 @@ void ALTIUM_PCB::ParseComponentsBodies6Data( const ALTIUM_PCB_COMPOUND_FILE&    
         }
 
         if( !elem.modelIsEmbedded )
+        {
+            importNativeBody( *m_components.at( elem.component ), elem, m_reporter );
             continue;
+        }
 
         auto modelTuple = m_EmbeddedModels.find( elem.modelId );
 
@@ -2033,6 +2183,7 @@ void ALTIUM_PCB::ParseComponentsBodies6Data( const ALTIUM_PCB_COMPOUND_FILE&    
 
         EMBEDDED_FILES::EMBEDDED_FILE* file = new EMBEDDED_FILES::EMBEDDED_FILE();
         file->name = modelData.m_modelname;
+        file->type = EMBEDDED_FILES::EMBEDDED_FILE::FILE_TYPE::MODEL;
 
         wxMemoryInputStream  compressedStream( modelData.m_data.data(), modelData.m_data.size() );
         wxZlibInputStream    zlibStream( compressedStream );

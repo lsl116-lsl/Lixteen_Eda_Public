@@ -44,6 +44,7 @@
 #include <footprint_library_adapter.h>
 #include <eda_3d_viewer_frame.h>
 #include <project_pcb.h>
+#include <3d_canvas/imported_model_sources.h>
 #include <pad.h>
 #include <pcb_track.h>
 
@@ -1925,11 +1926,15 @@ void RENDER_3D_RAYTRACE_BASE::load3DModels( CONTAINER_3D& aDstContainer,
         return;
     }
 
-    // Go for all footprints
+    IMPORTED_MODEL_SOURCES imported;
+    imported.Reload( m_boardAdapter.GetBoard() );
+
     for( FOOTPRINT* fp : m_boardAdapter.GetBoard()->Footprints() )
     {
-        if( !fp->Models().empty()
-          && m_boardAdapter.IsFootprintShown( fp ) )
+        const FOOTPRINT* source = imported.Source( fp );
+
+        if( !source->Models().empty()
+            && m_boardAdapter.IsFootprintShown( fp, imported.InferredMount( fp ) ) )
         {
             double zpos = m_boardAdapter.GetFootprintZPos( fp->IsFlipped() );
 
@@ -1987,14 +1992,14 @@ void RENDER_3D_RAYTRACE_BASE::load3DModels( CONTAINER_3D& aDstContainer,
                 }
             }
 
-            for( FP_3DMODEL& model : fp->Models() )
+            for( const FP_3DMODEL& model : source->Models() )
             {
                 if( !model.m_Show || model.m_Filename.empty() )
                     continue;
 
                 // get it from cache
                 std::vector<const EMBEDDED_FILES*> embeddedFilesStack;
-                embeddedFilesStack.push_back( fp->GetEmbeddedFiles() );
+                embeddedFilesStack.push_back( source->GetEmbeddedFiles() );
                 embeddedFilesStack.push_back( m_boardAdapter.GetBoard()->GetEmbeddedFiles() );
 
                 const S3DMODEL* modelPtr = cacheMgr->GetModel( model.m_Filename, footprintBasePath,

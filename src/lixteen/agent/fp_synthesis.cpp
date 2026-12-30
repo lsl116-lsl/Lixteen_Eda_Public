@@ -1,5 +1,8 @@
 #include "lixteen/agent/sch_synthesis.h"
+#include "lixteen/library/stock_single_header.h"
 #include "lixteen/library/stock_envelopes.h"
+#include "lixteen/library/chip_silk.h"
+#include "lixteen/library/ipc7351_wizard.h"
 #include "agent/sch_synthesis_internal.h"
 #include "lixteen/util/sexpr.h"
 #include "lixteen/util/str.h"
@@ -43,7 +46,7 @@ void EmitSmdPad(std::ostringstream& ss,
 }
 
 void EmitThtPad(std::ostringstream& ss,
-                const SynthFootprintPadInfo& pad)
+                const SynthFootprintPadInfo& pad, bool shieldSlot)
 {
     if (pad.pad_type == "np_thru_hole")
     {
@@ -57,7 +60,7 @@ void EmitThtPad(std::ostringstream& ss,
     ss << "\t(pad \"" << EscapeSexprString(pad.number) << "\" thru_hole " << pad.shape
        << " (at " << FormatCoordMm(pad.x_mm) << " " << FormatCoordMm(pad.y_mm) << ")"
        << " (size " << FormatCoordMm(pad.width_mm) << " " << FormatCoordMm(pad.height_mm) << ")"
-       << " (drill " << FormatCoordMm(pad.drill_mm) << ")"
+       << (shieldSlot ? " (drill oval 0.5 1.2)" : " (drill " + FormatCoordMm(pad.drill_mm) + ")")
        << " (layers \"*.Cu\" \"*.Mask\"))\n";
 }
 
@@ -234,6 +237,27 @@ bool TryInferFootprintSpecFromName(std::string_view fp_name, SynthFootprintSpec&
     {
         out_spec.high_density = true;
         low.erase(low.size() - 3);
+    }
+
+    // Supplier-specific land patterns must win over generic package inference.
+    if (low == "usb_c_receptacle_poweronly" || low == "usb_c_6p_hro_31_m_17")
+    {
+        out_spec.package_type = "hro_31_m_17";
+        out_spec.pin_count = 6;
+        out_spec.body_width_mm = 8.94;
+        out_spec.body_height_mm = 6.80;
+        return true;
+    }
+    if (low == "soic-8w" || low == "soic-8w_5.3x5.3_p1.27_208mil" ||
+        low == "esop-8-tp4056" || low == "esop-8_3.9x4.9_p1.27_tp4056")
+    {
+        const bool wide = low.starts_with("soic-8w");
+        out_spec.package_type = wide ? "soic_208" : "esop_tp4056";
+        out_spec.pin_count = 8;
+        out_spec.pitch_mm = 1.27;
+        out_spec.body_width_mm = wide ? 5.3 : 3.9;
+        out_spec.body_height_mm = wide ? 5.3 : 4.9;
+        return true;
     }
 
     if (low.find("testpoint") != std::string::npos || low == "tp" || low.rfind("tp_", 0) == 0)
@@ -778,7 +802,7 @@ std::string SynthesizeFootprintVrml2Model(const SynthFootprintSpec&         raw_
         return wrl.str();
     }
 
-    if (pkg == "usb_c_power")
+    if (pkg == "usb_c_power" || pkg == "hro_31_m_17")
     {
         // Horizontal brushed stainless-steel USB-C receptacle shell + dark recessed port opening + rear leads
         EmitVrmlBox(wrl, 0.0, 0.0, usbShell * 0.5, fab_w, fab_h, usbShell, 0.78, 0.80, 0.84, 0.90, 0.82);
@@ -884,11 +908,16 @@ std::string SynthesizeFootprintVrml2Model(const SynthFootprintSpec&         raw_
 
 // The model needs the pads and courtyard of the emitted footprint. Keep the
 // generated body until the WRL write succeeds, instead of building it twice.
+enum class ChipSilk { Current, TwoBars, OriginalBox, CompactBox, BodyRails };
+
 static std::string synthesizeFootprintBody(
     const SynthFootprintSpec& raw_spec,
     std::vector<SynthFootprintPadInfo>* out_pads,
     double* out_crtyd_w_mm,
-    double* out_crtyd_h_mm)
+    double* out_crtyd_h_mm,
+    ChipSilk silk = ChipSilk::Current,
+    double* bodyX = nullptr, double* bodyY = nullptr,
+    double* legacyWidth = nullptr, double* legacyHeight = nullptr)
 {
     if (out_pads) out_pads->clear();
 
@@ -1132,14 +1161,17 @@ static std::string synthesizeFootprintBody(
         fab_w = 18.0; fab_h = 25.5;
         crtyd_w = 19.6; crtyd_h = 27.0;
         const double pitch = 1.27;
-        // 14 left pins (1..14), 12 bottom pins (15..26), 14 right pins (27..40) + center EP (41)
+        // Espressif ESP32-S3-WROOM-1 datasheet v1.8, Fig. 11-1. Datum at body centre.
+        // Side pad 1 is 7.49 from the top. EP41 is a 3 x 3 array on a single net.
         for (int i = 0; i < 14; ++i)
-            pads.push_back({std::to_string(i + 1), "smd", "roundrect", -8.75, -6.20 + i * pitch, 1.50, 0.85, 0.0});
+            pads.push_back({std::to_string(i + 1), "smd", "roundrect", -8.75, -5.26 + i * pitch, 1.50, 0.90, 0.0});
         for (int i = 0; i < 12; ++i)
-            pads.push_back({std::to_string(15 + i), "smd", "roundrect", -6.985 + i * pitch, 12.50, 0.85, 1.50, 0.0});
+            pads.push_back({std::to_string(15 + i), "smd", "roundrect", -6.985 + i * pitch, 12.50, 0.90, 1.50, 0.0});
         for (int i = 0; i < 14; ++i)
-            pads.push_back({std::to_string(27 + i), "smd", "roundrect",  8.75, 10.31 - i * pitch, 1.50, 0.85, 0.0});
-        pads.push_back({"41", "smd", "rect", 0.0, 2.0, 4.5, 4.5, 0.0});
+            pads.push_back({std::to_string(27 + i), "smd", "roundrect",  8.75, 11.25 - i * pitch, 1.50, 0.90, 0.0});
+        for (int row = -1; row <= 1; ++row)
+            for (int col = -1; col <= 1; ++col)
+                pads.push_back({"41", "smd", "rect", -1.50 + col * 1.40, 2.46 + row * 1.40, 0.90, 0.90, 0.0});
     }
     else if (pkg == "sw_smd_4p")
     {
@@ -1265,6 +1297,41 @@ static std::string synthesizeFootprintBody(
             pads.push_back({pin_num(4), "smd", "roundrect", 1.2, -0.95, 1.1, 0.6, 0.0});
         }
     }
+    else if (pkg == "soic_208" || pkg == "esop_tp4056")
+    {
+        // Winbond AN0000009 p.9 (208 mil) and C16581 ESOP-8 land pattern, pin 1 upper left.
+        const bool wide = pkg == "soic_208";
+        fab_w = wide ? 5.3 : 3.9;
+        fab_h = wide ? 5.3 : 4.9;
+        crtyd_w = wide ? 10.4 : 7.6;
+        crtyd_h = fab_h + 0.6;
+        for (int i = 0; i < 8; ++i)
+        {
+            const double x = wide ? 3.95 : 2.9083;
+            const double y = ((i < 4 ? i : 7 - i) - 1.5) * 1.27;
+            pads.push_back({std::to_string(i + 1), "smd", "rect", i < 4 ? -x : x, y,
+                            wide ? 1.90 : 1.20, wide ? 0.80 : 0.60, 0.0});
+        }
+        // TP4056 rev. 2.4 p.13 requires the exposed slug tied to GND (existing symbol pin 3).
+        if (!wide) pads.push_back({"3", "smd", "rect", 0, 0, 2.4, 3.3, 0.0});
+    }
+    else if (pkg == "hro_31_m_17")
+    {
+        // HRO TYPE-C-31-M-17 component side. Origin at the centre of the four SH slots.
+        fab_w = 8.94;
+        fab_h = 6.80;
+        crtyd_w = 10.4;
+        crtyd_h = 9.8;
+        // B12, B9, A5, B5, A9, A12. Repeat GND and VBUS numbers for USB_C_Power.
+        constexpr const char* pins[] = {"2", "1", "3", "4", "1", "2"};
+        constexpr double x[] = {-2.75, -1.52, -0.50, 0.50, 1.52, 2.75};
+        constexpr double w[] = {0.90, 0.80, 0.70, 0.70, 0.80, 0.90};
+        for (int i = 0; i < 6; ++i)
+            pads.push_back({pins[i], "smd", "rect", x[i], -2.13, w[i], 1.50, 0.0});
+        for (double sx : {-4.32, 4.32})
+            for (double sy : {-1.90, 1.90})
+                pads.push_back({"SH", "thru_hole", "oval", sx, sy, 1.0, 1.70, 0.50});
+    }
     else if (pkg == "usb_c_power")
     {
         // Real horizontal SMD USB Type-C 6-pin/4-net power-only receptacle (JLC/HRO TYPE-C-6P class):
@@ -1296,8 +1363,8 @@ static std::string synthesizeFootprintBody(
         is_tht = true;
         const int n = std::clamp(raw_spec.pin_count > 0 ? raw_spec.pin_count : 4, 2, 16);
         const double pitch = raw_spec.pitch_mm > 0.1 ? raw_spec.pitch_mm : 2.54;
-        const double drill = raw_spec.drill_mm > 0.1 ? raw_spec.drill_mm : 1.0;
-        const double psize = 1.7;
+        const double drill = raw_spec.drill_mm > 0.1 ? raw_spec.drill_mm : library::stock::SingleHeader::drill;
+        const double psize = library::stock::SingleHeader::land;
         fab_w = 2.54;
         fab_h = static_cast<double>(n) * pitch;
         crtyd_w = 3.6;
@@ -1462,7 +1529,7 @@ static std::string synthesizeFootprintBody(
         }
     }
 
-    // Apply compact HD scaling to SOT/QFN/LQFP pads when requested
+    // HD shortens lands only. Pitch, row spacing and EP centre are package constraints.
     if (is_hd && (pkg == "sot23_3" || pkg == "sot23_5" || pkg == "sot23_6" || pkg == "qfn" || pkg == "lqfp"))
     {
         for (auto& p : pads)
@@ -1471,15 +1538,77 @@ static std::string synthesizeFootprintBody(
             {
                 if (p.width_mm > p.height_mm) p.width_mm *= 0.85;
                 else p.height_mm *= 0.85;
-                p.x_mm *= 0.96;
-                p.y_mm *= 0.96;
             }
         }
         crtyd_w = std::max(fab_w + 0.20, crtyd_w - 0.35);
         crtyd_h = std::max(fab_h + 0.20, crtyd_h - 0.35);
     }
 
+    // Keep 3D sizing independent from the clearance needed for identification ink.
+    if (legacyWidth) *legacyWidth = crtyd_w;
+    if (legacyHeight) *legacyHeight = crtyd_h;
+
+    const bool grid = pkg == "bga" || pkg == "wlcsp" || pkg == "csp";
+    const bool bottomLeads = pkg == "to252" || pkg == "to263_5" ||
+        pkg == "sot223_3" || pkg == "sot-223-3" || pkg == "sot-223";
+    const bool chipFrame = silk == ChipSilk::Current && !is_board_only && pads.size() >= 3 &&
+        (grid || bottomLeads || pkg == "mod_esp32_s3" || pkg == "soic_208" || pkg == "esop_tp4056" ||
+         pkg == "qfn" || pkg == "lqfp" || pkg == "soic" || pkg == "tssop" || pkg == "msop" ||
+         pkg == "dfn" || pkg.starts_with("sot23_") || pkg.starts_with("sot-23"));
+    // The shared SOD-323 stock land pattern serves the bidirectional PESD5V0S1BA.
+    // Do not infer a required polarity from the package alone.
+    const bool neutral = pkg == "sod323" && lowFpName == "sod-323";
+    const bool marked = pin_num(0) == "1" && pin_num(1) == "2" &&
+                        ((pkg == "sod123" && (lowFpName == "sod-123" || lowFpName == "d_sod123")) || (pkg == "d_sma" && lowFpName == "sma") ||
+                         (pkg.starts_with("chip_") && lowFpName.starts_with("led_")));
+    const bool closed = silk == ChipSilk::Current && pads.size() == 2 && (marked || neutral);
+    double frameX = 0, frameY = 0, markX = 0, arm = 0;
+    double dotX = 0, dotY = 0, dotRadius = 0;
+    if (closed || chipFrame)
+    {
+        frameX = fab_w / 2;
+        frameY = fab_h / 2;
+        for (const auto& p : pads)
+        {
+            frameX = std::max(frameX, std::abs(p.x_mm) + p.width_mm / 2);
+            frameY = std::max(frameY, std::abs(p.y_mm) + p.height_mm / 2);
+        }
+    }
+    if (chipFrame)
+    {
+        frameX += 0.22;
+        frameY += 0.22;
+        crtyd_w = std::max(crtyd_w, 2 * (frameX + 0.10));
+        crtyd_h = std::max(crtyd_h, 2 * (frameY + 0.10));
+        // Locate the actual land. Never mark an exposed pad or guess from file order.
+        const auto first = std::find_if(pads.begin(), pads.end(), [grid](const auto& p) {
+            return p.number == (grid ? "A1" : "1");
+        });
+        if (first != pads.end())
+        {
+            dotRadius = std::clamp(std::min(frameX, frameY) * 0.075, 0.14, 0.24);
+            const double gap = dotRadius + 0.24;
+            dotX = bottomLeads ? first->x_mm : std::copysign(frameX + gap, first->x_mm);
+            dotY = bottomLeads ? std::copysign(frameY + gap, first->y_mm) : first->y_mm;
+            crtyd_w = std::max(crtyd_w, 2 * (std::abs(dotX) + dotRadius + 0.12));
+            crtyd_h = std::max(crtyd_h, 2 * (std::abs(dotY) + dotRadius + 0.12));
+        }
+    }
+    else if (closed)
+    {
+        frameX += 0.20;
+        frameY += 0.16;
+        // The only polarity cue on silk is a short stripe beside K. The gap
+        // between stroke edges is 0.14 mm, including on the smallest LED.
+        arm = std::clamp(frameY * 0.46, 0.20, 0.48);
+        markX = frameX + 0.28;
+        crtyd_w = std::max(crtyd_w, 2 * (marked ? markX + 0.16 : frameX + 0.07));
+        crtyd_h = std::max(crtyd_h, 2 * (frameY + 0.07));
+    }
+
     if (out_pads) *out_pads = pads;
+    if (bodyX) *bodyX = fab_w;
+    if (bodyY) *bodyY = fab_h;
     if (out_crtyd_w_mm) *out_crtyd_w_mm = crtyd_w;
     if (out_crtyd_h_mm) *out_crtyd_h_mm = crtyd_h;
 
@@ -1616,6 +1745,12 @@ static std::string synthesizeFootprintBody(
            << "\t(fp_line (start " << FormatCoordMm(barX - 0.38) << " -0.24) (end " << FormatCoordMm(barX - 0.38)
            << " 0.24) (stroke (width 0.14) (type solid)) (layer \"F.SilkS\"))\n";
     }
+    else if (pkg == "hro_31_m_17")
+    {
+        // Reference only. Do not cut the user's board.
+        ss << "\t(fp_rect (start -4.47 -3.40) (end 4.47 3.40) (stroke (width 0.08) (type solid)) (fill no) (layer \"F.Fab\"))\n"
+           << "\t(fp_line (start -4.8 4.5) (end 4.8 4.5) (stroke (width 0.08) (type dash)) (layer \"F.Fab\"))\n";
+    }
     else if (pkg == "usb_c_power")
     {
         ss << "\t(fp_rect (start " << FormatCoordMm(-fab_w * 0.5) << " " << FormatCoordMm(-fab_h * 0.5)
@@ -1634,8 +1769,17 @@ static std::string synthesizeFootprintBody(
            << ") (end " << FormatCoordMm(fab_w * 0.5) << " " << FormatCoordMm(fab_h * 0.5)
            << ") (stroke (width 0.08) (type solid)) (fill no) (layer \"F.Fab\"))\n";
 
-        // Fine 0.10 mm silkscreen cleanly outside pads (zero silk-on-pad)
-        if (pkg.rfind("chip_", 0) == 0 || pkg.rfind("jumper_", 0) == 0 ||
+        if (chipFrame)
+        {
+            ss << "\t(fp_rect (start " << FormatCoordMm(-frameX) << " " << FormatCoordMm(-frameY)
+               << ") (end " << FormatCoordMm(frameX) << " " << FormatCoordMm(frameY)
+               << ") (stroke (width 0.12) (type solid)) (fill no) (layer \"F.SilkS\"))\n";
+            if (dotRadius > 0)
+                ss << "\t(fp_circle (center " << FormatCoordMm(dotX) << " " << FormatCoordMm(dotY)
+                   << ") (end " << FormatCoordMm(dotX + dotRadius) << " " << FormatCoordMm(dotY)
+                   << ") (stroke (width 0.10) (type solid)) (fill yes) (layer \"F.SilkS\"))\n";
+        }
+        else if (pkg.rfind("chip_", 0) == 0 || pkg.rfind("jumper_", 0) == 0 ||
             pkg == "sod123" || pkg == "sod323" || pkg == "d_sma" || pkg == "power_ind")
         {
             const bool isPolarized2Pin =
@@ -1643,9 +1787,34 @@ static std::string synthesizeFootprintBody(
                  lowFpName.rfind("led", 0) == 0 || lowFpName.rfind("d_", 0) == 0 ||
                  lowFpName.find("diode") != std::string::npos || lowFpName.find("tvs") != std::string::npos);
 
-            const double barX = std::max(0.14, fab_w * 0.28);
+            const bool small = pkg == "chip_0201" || pkg == "jumper_0201";
+            const bool bodyRails = silk == ChipSilk::BodyRails && small &&
+                    (lowFpName.starts_with("r_") || lowFpName.starts_with("c_") || lowFpName.starts_with("l_"));
+            const double barX = bodyRails ? library::stock::BodyRailHalfLength(fab_w)
+                                          : std::max(0.14, fab_w * 0.28);
             const double barY = std::max(fab_h * 0.5 + 0.15, (pads.empty() ? 0.4 : pads[0].height_mm * 0.5) + 0.16);
-            if (isPolarized2Pin && !pads.empty())
+            if (closed)
+            {
+                // Physical strokes, also visible in Gerbers and the line-only library preview.
+                const auto line = [&](double x1, double y1, double x2, double y2,
+                                      const char* width = "0.10", const char* layer = "F.SilkS") {
+                    ss << "\t(fp_line (start " << FormatCoordMm(x1) << " " << FormatCoordMm(y1)
+                       << ") (end " << FormatCoordMm(x2) << " " << FormatCoordMm(y2)
+                       << ") (stroke (width " << width << ") (type solid)) (layer \"" << layer << "\"))\n";
+                };
+                line(-frameX,-frameY, frameX,-frameY);
+                line( frameX,-frameY, frameX, frameY);
+                line( frameX, frameY,-frameX, frameY);
+                line(-frameX, frameY,-frameX,-frameY);
+                if (marked)
+                {
+                    // LX_SYM_Discrete D, D_Schottky and LED: 1 = K (-), 2 = A (+).
+                    line(-markX, -arm, -markX, arm, "0.18");
+                    const double band = -fab_w * 0.5 + std::min(0.35, fab_w * 0.22);
+                    line(band, -fab_h / 2, band, fab_h / 2, "0.10", "F.Fab");
+                }
+            }
+            else if (isPolarized2Pin && !pads.empty())
             {
                 // IPC-7351B Cathode U-bracket + bold vertical K-bar strictly outside Pad 1 (-X = Cathode)
                 const double pad1LeftEdge = pads[0].x_mm - pads[0].width_mm * 0.5;
@@ -1668,6 +1837,34 @@ static std::string synthesizeFootprintBody(
                    << ") (end " << FormatCoordMm(-fab_w * 0.5 + std::min(0.35, fab_w * 0.22))
                    << " " << FormatCoordMm(fab_h * 0.5)
                    << ") (stroke (width 0.10) (type solid)) (layer \"F.Fab\"))\n";
+            }
+            else if (!bodyRails && silk != ChipSilk::TwoBars && pads.size() == 2 &&
+                     (lowFpName.starts_with("r_") || lowFpName.starts_with("c_") ||
+                      lowFpName.starts_with("l_") || pkg == "power_ind"))
+            {
+                library::stock::ChipSilkFrame frame;
+                const bool current = silk == ChipSilk::Current;
+                if (current && pkg == "power_ind")
+                    frame.IncludeBody(fab_w, fab_h);
+
+                // Reproduce the old copper-only rectangles exactly for the upgrade comparison.
+                const double offset = current ? library::stock::ChipSilkFrame::offset :
+                        (small && silk == ChipSilk::CompactBox ? 0.16 : 0.20);
+                for (const auto& pad : pads)
+                    frame.IncludePad(pad.x_mm, pad.y_mm, pad.width_mm, pad.height_mm,
+                                     pad.shape == "roundrect" ? 0.25 : 0.0, 0.0, offset);
+
+                const double x = frame.x, y = frame.y;
+                if (current && lowFpName.starts_with("c_"))
+                {
+                    library::stock::EmitCapacitorSilk(ss, x, y, frame.radius);
+                }
+                else
+                {
+                    ss << "\t(fp_rect (start " << FormatCoordMm(-x) << " " << FormatCoordMm(-y)
+                       << ") (end " << FormatCoordMm(x) << " " << FormatCoordMm(y)
+                       << ") (stroke (width 0.10) (type solid)) (fill no) (layer \"F.SilkS\"))\n";
+                }
             }
             else
             {
@@ -1705,7 +1902,8 @@ static std::string synthesizeFootprintBody(
                << FormatCoordMm(p1y)
                << ") (stroke (width 0.10) (type solid)) (fill yes) (layer \"F.SilkS\"))\n";
         }
-        else if (pkg == "qfn" || pkg == "lqfp" || pkg == "soic" || pkg == "tssop" || pkg == "msop" || pkg == "dfn" ||
+        else if (pkg == "soic_208" || pkg == "esop_tp4056" ||
+                 pkg == "qfn" || pkg == "lqfp" || pkg == "soic" || pkg == "tssop" || pkg == "msop" || pkg == "dfn" ||
                  pkg == "bga" || pkg == "wlcsp" || pkg == "csp")
         {
             if (pkg == "bga" || pkg == "wlcsp" || pkg == "csp")
@@ -1745,7 +1943,18 @@ static std::string synthesizeFootprintBody(
 
     for (const auto& pad : pads)
     {
-        if (pad.pad_type == "thru_hole" || pad.pad_type == "np_thru_hole") EmitThtPad(ss, pad);
+        if (pad.pad_type == "thru_hole" || pad.pad_type == "np_thru_hole")
+            EmitThtPad(ss, pad, pkg == "hro_31_m_17");
+        else if (pkg == "soic_208")
+        {
+            // AN0000009 stencil: 1.8 x 0.7, offset outwards by 0.05 mm.
+            const double x = pad.x_mm + (pad.x_mm < 0 ? -0.05 : 0.05);
+            ss << "\t(pad \"" << pad.number << "\" smd rect (at " << FormatCoordMm(pad.x_mm)
+               << " " << FormatCoordMm(pad.y_mm) << ") (size 1.9 0.8) (layers \"F.Cu\" \"F.Mask\"))\n"
+               << "\t(fp_rect (start " << FormatCoordMm(x - 0.9) << " " << FormatCoordMm(pad.y_mm - 0.35)
+               << ") (end " << FormatCoordMm(x + 0.9) << " " << FormatCoordMm(pad.y_mm + 0.35)
+               << ") (stroke (width 0) (type solid)) (fill yes) (layer \"F.Paste\"))\n";
+        }
         else EmitSmdPad(ss, pad);
     }
     return ss.str();
@@ -1762,6 +1971,43 @@ static void finishFootprint(std::string& text, std::string_view model_3d_path)
                 "\t)\n";
     }
     text += "\t(embedded_fonts no)\n)\n";
+}
+
+std::string StockFootprintVrml(const SynthFootprintSpec& spec)
+{
+    double cw = 0, ch = 0;
+    std::vector<SynthFootprintPadInfo> pads;
+    // The legacy VRML envelope must not grow with external polarity marks.
+    synthesizeFootprintBody(spec, &pads, &cw, &ch, ChipSilk::TwoBars);
+    const auto pkg = ToLowerAscii(spec.package_type);
+    const bool dedicated = pkg == "soic_208" || pkg == "esop_tp4056" || pkg == "hro_31_m_17";
+    return SynthesizeFootprintVrml2Model(spec, spec.name, pkg, pads,
+        dedicated ? spec.body_width_mm : std::max(0.8, cw - 1.2),
+        dedicated ? spec.body_height_mm : std::max(0.6, ch - 1.0), spec.is_board_only);
+}
+
+bool MatchesPreviousStockVrml(const SynthFootprintSpec& spec, std::string_view original)
+{
+    if (original.empty()) return false;
+    // v8 power inductors and v9 chips derived their VRML envelope from the courtyard.
+    std::vector<SynthFootprintPadInfo> pads;
+    double cw = 0.0, ch = 0.0;
+    synthesizeFootprintBody(spec, &pads, &cw, &ch);
+    return original == SynthesizeFootprintVrml2Model(spec, spec.name, spec.package_type, pads,
+            std::max(0.8, cw - 1.2), std::max(0.6, ch - 1.0), false);
+}
+
+bool MatchesPreviousStockChip(const SynthFootprintSpec& spec, std::string_view uri, std::string_view original)
+{
+    if (original.empty()) return false;
+    auto matches = [&](ChipSilk style) {
+        auto previous = synthesizeFootprintBody(spec, nullptr, nullptr, nullptr, style);
+        finishFootprint(previous, uri);
+        return previous == original;
+    };
+    if (original.find("(fp_line ") != std::string_view::npos)
+        return matches(ChipSilk::TwoBars) || matches(ChipSilk::BodyRails);
+    return matches(ChipSilk::OriginalBox) || matches(ChipSilk::CompactBox);
 }
 
 std::string SynthesizeKiCadFootprintMod(
@@ -1814,14 +2060,29 @@ bool WriteFootprintModFileWithModelDir(
 
     std::vector<SynthFootprintPadInfo> pads;
     double                             cw = 0.0, ch = 0.0;
-    std::string text = synthesizeFootprintBody(resolvedSpec, &pads, &cw, &ch);
+    double bodyX = 0.0, bodyY = 0.0;
+    std::string text = synthesizeFootprintBody(resolvedSpec, &pads, nullptr, nullptr,
+                                               ChipSilk::Current, &bodyX, &bodyY, &cw, &ch);
 
     const std::string pkgLow = ToLowerAscii(resolvedSpec.package_type);
-    const double fabW = std::max(0.8, cw - 1.2);
-    const double fabH = std::max(0.6, ch - 1.0);
+    const bool dedicated = pkgLow == "soic_208" || pkgLow == "esop_tp4056" || pkgLow == "hro_31_m_17";
+    const double fabW = dedicated ? resolvedSpec.body_width_mm : std::max(0.8, cw - 1.2);
+    const double fabH = dedicated ? resolvedSpec.body_height_mm : std::max(0.6, ch - 1.0);
     const bool boardOnly = resolvedSpec.is_board_only || (pkgLow == "mounting_hole");
-    const std::string wrlBody = SynthesizeFootprintVrml2Model(
-        resolvedSpec, item_name, pkgLow, pads, fabW, fabH, boardOnly);
+    std::string wrlBody;
+    if (!boardOnly && (pkgLow.starts_with("chip_") || pkgLow.starts_with("jumper_")) &&
+        (item_name.starts_with("R_") || item_name.starts_with("C_") || item_name.starts_with("L_")))
+    {
+        library::IpcFootprintResult envelope;
+        envelope.resolved_name = item_name;
+        envelope.body_w_mm = bodyX;
+        envelope.body_h_mm = bodyY;
+        envelope.body_z_mm = library::stock::ChipHeight(item_name, bodyX);
+        wrlBody = library::SynthesizeIpc7351Vrml2(
+            library::MakeDefaultIpcFootprintParams(library::IpcPackageArchetype::Chip2Pin), envelope);
+    }
+    else
+        wrlBody = SynthesizeFootprintVrml2Model(resolvedSpec, item_name, pkgLow, pads, fabW, fabH, boardOnly);
 
     std::string relModelPath;
     if (!wrlBody.empty())
@@ -1877,3 +2138,15 @@ bool WriteFootprintModFile(
 }
 
 }  // namespace lixteen::agent
+
+std::string lixteen::library::stock::SingleHeader::Vrml() const
+{
+    agent::SynthFootprintSpec spec;
+    spec.name = stem;
+    spec.package_type = "pin_header_1xN";
+    spec.pin_count = pins;
+    spec.pitch_mm = pitch;
+    std::vector<agent::SynthFootprintPadInfo> pads;
+    agent::SynthesizeKiCadFootprintMod(spec, &pads);
+    return agent::SynthesizeFootprintVrml2Model(spec, stem, "pin_header_1xn", pads, pitch, pins * pitch, false);
+}

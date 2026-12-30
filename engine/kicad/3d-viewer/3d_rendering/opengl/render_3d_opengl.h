@@ -28,6 +28,7 @@
 #include <kicad_gl/kiglad.h> // Must be included first
 
 #include "../render_3d_base.h"
+#include <3d_canvas/imported_model_sources.h>
 #include "layer_triangles.h"
 #include "3d_spheres_gizmo.h"
 
@@ -311,6 +312,7 @@ private:
     SHAPE_POLY_SET m_antiBoardPolys; ///< The negative polygon representation of the board
                                      ///< outline.
     SPHERES_GIZMO* m_spheres_gizmo;
+    IMPORTED_MODEL_SOURCES m_importedModels;
 };
 
 #endif // RENDER_3D_OPENGL_H

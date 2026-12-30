@@ -338,7 +338,7 @@ CREATE TABLE IF NOT EXISTS deleted_builtins (
                 sqlite3_exec(db, alter.c_str(), nullptr, nullptr, nullptr);
             }
         };
-        ensureColumn("symbols", "verify_status", "TEXT NOT NULL DEFAULT 'verified'");
+        ensureColumn("symbols", "verify_status", "TEXT NOT NULL DEFAULT 'unverified'");
         ensureColumn("symbols", "verified_note", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("footprints", "model_3d_path", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("footprints", "revision", "INTEGER NOT NULL DEFAULT 1");
@@ -349,7 +349,7 @@ CREATE TABLE IF NOT EXISTS deleted_builtins (
         ensureColumn("footprints", "silk_width_mm", "REAL NOT NULL DEFAULT 0.10");
         ensureColumn("footprints", "geom_fingerprint", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("footprints", "aliases_json", "TEXT NOT NULL DEFAULT ''");
-        ensureColumn("footprints", "verify_status", "TEXT NOT NULL DEFAULT 'verified'");
+        ensureColumn("footprints", "verify_status", "TEXT NOT NULL DEFAULT 'unverified'");
         ensureColumn("footprints", "verified_note", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("parts", "revision", "INTEGER NOT NULL DEFAULT 1");
         ensureColumn("parts", "updated_at_epoch", "INTEGER NOT NULL DEFAULT 0");
@@ -373,7 +373,7 @@ CREATE TABLE IF NOT EXISTS deleted_builtins (
         ensureColumn("parts", "temp_max_c", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn("parts", "spec_tag", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("parts", "height_mm", "REAL NOT NULL DEFAULT 0");
-        ensureColumn("parts", "verify_status", "TEXT NOT NULL DEFAULT 'verified'");
+        ensureColumn("parts", "verify_status", "TEXT NOT NULL DEFAULT 'unverified'");
         ensureColumn("parts", "verified_note", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("parts", "vin_range", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("parts", "vout_range", "TEXT NOT NULL DEFAULT ''");
@@ -385,9 +385,18 @@ CREATE TABLE IF NOT EXISTS deleted_builtins (
         sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_fp_geom_fp ON footprints(geom_fingerprint, density_tier);", nullptr, nullptr, nullptr);
     }
 
+    if (!initLibraryReviewLocked())
+    {
+        if (out_err) *out_err = "无法建立五级认证记录";
+        return false;
+    }
     loadDeletedBuiltinsLocked();
     seedCategoriesIntoMemoryAndDb();
     seedBuiltinsIntoMemoryAndDb();
+    loadSymbolPreferencesLocked();
+    for (auto& p : m_parts) if (p.verify_status!="error") p.verify_status="unverified";
+    for (auto& s : m_symbols) if (s.verify_status!="error") s.verify_status="unverified";
+    for (auto& f : m_footprints) if (f.verify_status!="error") f.verify_status="unverified";
     syncPartHeightsFromFootprintsLocked();
     seedPrimaryAlternatesIfEmpty();
     return true;
@@ -542,7 +551,7 @@ bool PartsDatabase::persistSymbolRow(const SymbolRecord& rec, std::string* out_e
     bindStr(14, PathToUtf8String(rec.disk_sym_lib_path));
     sqlite3_bind_int(st, 15, std::max(1, rec.revision));
     sqlite3_bind_int64(st, 16, rec.updated_at_epoch);
-    bindStr(17, rec.verify_status.empty() ? "verified" : rec.verify_status);
+    bindStr(17, rec.verify_status == "error" ? "error" : "unverified");
     bindStr(18, rec.verified_note);
     const int rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -665,7 +674,7 @@ bool PartsDatabase::persistFootprintRow(const FootprintRecord& rec, std::string*
     sqlite3_bind_double(st, 22, rec.silk_width_mm > 0.0 ? rec.silk_width_mm : 0.10);
     bindStr(23, rec.geom_fingerprint);
     bindStr(24, rec.aliases_json);
-    bindStr(25, rec.verify_status.empty() ? "verified" : rec.verify_status);
+    bindStr(25, rec.verify_status == "error" ? "error" : "unverified");
     bindStr(26, rec.verified_note);
     const int rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -714,9 +723,13 @@ bool PartsDatabase::persistPartRow(const PartRecord& rec, std::string* out_err)
     bindStr(1, rec.part_id);
     bindStr(2, rec.category);
     bindStr(3, rec.title);
-    bindStr(4, rec.symbol_lib_id);
+    // A favorite, category or price update must not turn a preference into
+    // the original symbol. Only the overlay is allowed to own that change.
+    const auto original=originalSymbolLocked(rec);
+    bindStr(4, original.empty()?rec.symbol_lib_id:original);
     bindStr(5, rec.value);
-    bindStr(6, rec.footprint_id);
+    const auto overrides=resourcesLocked(rec,false);
+    bindStr(6, overrides.active()?overrides.originalFootprint:rec.footprint_id);
     bindStr(7, rec.package_code);
     bindStr(8, rec.mpn);
     bindStr(9, rec.manufacturer);
@@ -749,7 +762,7 @@ bool PartsDatabase::persistPartRow(const PartRecord& rec, std::string* out_err)
     sqlite3_bind_int(st, 36, rec.temp_max_c);
     bindStr(37, rec.spec_tag);
     sqlite3_bind_double(st, 38, rec.height_mm);
-    bindStr(39, rec.verify_status.empty() ? "verified" : rec.verify_status);
+    bindStr(39, rec.verify_status == "error" ? "error" : "unverified");
     bindStr(40, rec.verified_note);
     bindStr(41, rec.vin_range);
     bindStr(42, rec.vout_range);
@@ -900,8 +913,7 @@ void PartsDatabase::ScanExternalPrettyDirectories(
             }
             const std::string fpStem = PathToUtf8String(entry.path().stem());
             const std::string fullId = nick.empty() ? fpStem : (nick + ":" + fpStem);
-            if (knownFpids.count(ToLowerAscii(fullId)) != 0 ||
-                knownFpids.count(ToLowerAscii(fpStem)) != 0)
+            if (knownFpids.count(ToLowerAscii(fullId)) != 0)
             {
                 continue;
             }
@@ -991,6 +1003,8 @@ void PartsDatabase::ScanGlobalUserLibraries(const std::filesystem::path& user_li
         return;
     }
 
+    // Directory mtimes cannot detect same-length edits or external evidence changes.
+    recheckReviewsLocked();
     std::uint64_t globalSig = 14695981039346656037ULL;
     auto mixDirSig = [&](const std::filesystem::path& p)
     {
@@ -1300,7 +1314,8 @@ void PartsDatabase::ScanGlobalUserLibraries(const std::filesystem::path& user_li
                     if (existing.model_3d_path.empty() || !std::filesystem::exists(existing.model_3d_path, ec))
                     {
                         const auto resolved3d = resolveModel3dForMod(entry.path(), nick, fpStem);
-                        if (!resolved3d.empty() && existing.model_3d_path != resolved3d)
+                        if (existing.model_3d_path != resolved3d && (!resolved3d.empty() ||
+                            (existing.source_kind == "builtin" && fpStem == "TP_D1.5_SMD")))
                         {
                             existing.model_3d_path = resolved3d;
                             changed = true;
@@ -1349,6 +1364,9 @@ void PartsDatabase::ScanGlobalUserLibraries(const std::filesystem::path& user_li
             else userFpIdxByStem[lowResolved] = newIdx;
         }
     }
+    // Scanning indexes the shared templates. The SKU-specific land and its
+    // validated STEP are resolved by the binding snapshot on use. Materializing
+    // every SKU here reads the entire optional model pack under m_mutex.
     m_lastGlobalScanRoot     = user_lib_root;
     m_lastGlobalScanMtimeSig = globalSig;
     m_lastGlobalScanTime     = std::chrono::steady_clock::now();
@@ -1359,6 +1377,7 @@ bool PartsDatabase::UpsertGlobalSymbol(const SymbolRecord& rec, std::string* out
 {
     std::unique_lock<std::shared_mutex> lk(m_mutex);
     SymbolRecord clean = rec;
+    if (clean.verify_status != "error") clean.verify_status = "unverified";
     clean.symbol_name  = TrimAscii(clean.symbol_name.empty() ? StripLibPrefix(clean.symbol_id) : clean.symbol_name);
     if (clean.symbol_name.empty())
     {
@@ -1381,6 +1400,11 @@ bool PartsDatabase::UpsertGlobalSymbol(const SymbolRecord& rec, std::string* out
     clean.unit_count       = std::max(1, clean.unit_count);
     clean.updated_at_epoch = NowUnixSeconds();
 
+    if (!revokeReviewLocked('s',clean.symbol_id,"新增或变更"))
+    {
+        if (out_err) *out_err="无法撤销旧认证";
+        return false;
+    }
     auto it = std::find_if(m_symbols.begin(), m_symbols.end(),
                            [&](const SymbolRecord& s) { return ToLowerAscii(s.symbol_id) == ToLowerAscii(clean.symbol_id); });
     if (it != m_symbols.end())
@@ -1397,7 +1421,9 @@ bool PartsDatabase::UpsertGlobalSymbol(const SymbolRecord& rec, std::string* out
     clearDeletedBuiltinLocked("symbol", clean.symbol_name);
     m_lastGlobalScanTime = {};
     invalidateReuseCacheLocked();
-    return persistSymbolRow(clean, out_err);
+    if (!persistSymbolRow(clean, out_err)) return false;
+    reviewBindingsLocked('s',clean.symbol_id);
+    return true;
 }
 
 namespace
@@ -1493,6 +1519,24 @@ bool PartsDatabase::DeleteGlobalSymbol(std::string_view             symbol_id,
         return false;
     }
 
+#ifdef LIXTEEN_HAS_SQLITE3
+    if (m_sqlite)
+    {
+        sqlite3_stmt* pref=nullptr;
+        if (sqlite3_prepare_v2(static_cast<sqlite3*>(m_sqlite),
+            "SELECT 1 FROM symbol_preferences WHERE original=?1 OR preferred=?1 LIMIT 1",-1,&pref,nullptr)!=SQLITE_OK)
+            return false;
+        sqlite3_bind_text(pref,1,it->symbol_id.c_str(),-1,SQLITE_TRANSIENT);
+        const auto rc=sqlite3_step(pref);
+        sqlite3_finalize(pref);
+        if (rc!=SQLITE_DONE)
+        {
+            if (out_err) *out_err="请先恢复使用此符号的器件，再删除符号";
+            return false;
+        }
+    }
+#endif
+    if (!revokeReviewLocked('s',it->symbol_id,"删除")) return false;
     const SymbolRecord recCopy = *it;
     bool               isBuiltinSym = (recCopy.source_kind == "builtin");
     std::string        tombSymId    = recCopy.symbol_id;
@@ -1539,17 +1583,34 @@ bool PartsDatabase::DeleteGlobalFootprint(std::string_view             footprint
                                           const std::filesystem::path& lib_root)
 {
     std::unique_lock<std::shared_mutex> lk(m_mutex);
-    const std::string low = ToLowerAscii(TrimAscii(footprint_id));
-    auto it = std::find_if(m_footprints.begin(), m_footprints.end(),
-                           [&](const FootprintRecord& f) {
-                               return ToLowerAscii(f.footprint_id) == low || ToLowerAscii(f.kicad_fpid) == low;
-                           });
-    if (it == m_footprints.end())
+    const auto id = TrimAscii(footprint_id);
+    const auto matches = [&](const FootprintRecord& f) {
+        return f.footprint_id == id || f.kicad_fpid == id;
+    };
+    auto it = std::find_if(m_footprints.begin(), m_footprints.end(), matches);
+    if (id.empty() || it == m_footprints.end() ||
+        std::find_if(std::next(it), m_footprints.end(), matches) != m_footprints.end())
     {
         if (out_err) *out_err = "未找到目标全局封装";
         return false;
     }
 
+#ifdef LIXTEEN_HAS_SQLITE3
+    sqlite3_stmt* links=nullptr;
+    if (sqlite3_prepare_v2(static_cast<sqlite3*>(m_sqlite),
+            "SELECT 1 FROM device_resources WHERE original IN (?1,?2) OR preferred IN (?1,?2) LIMIT 1",
+            -1,&links,nullptr)!=SQLITE_OK) return false;
+    sqlite3_bind_text(links,1,it->footprint_id.c_str(),-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(links,2,it->kicad_fpid.c_str(),-1,SQLITE_TRANSIENT);
+    const int linked=sqlite3_step(links);
+    sqlite3_finalize(links);
+    if (linked!=SQLITE_DONE)
+    {
+        if (out_err) *out_err="封装用于器件的个人选择或恢复，请先解除关联";
+        return false;
+    }
+#endif
+    if (!revokeReviewLocked('f',it->footprint_id,"删除")) return false;
     const FootprintRecord recCopy     = *it;
     bool                  isBuiltinFp = (recCopy.source_kind == "builtin");
     std::string           tombFpId    = recCopy.footprint_id;
@@ -1568,40 +1629,94 @@ bool PartsDatabase::DeleteGlobalFootprint(std::string_view             footprint
             }
         }
     }
-    if (isBuiltinFp)
+    namespace fs = std::filesystem;
+    auto fail = [&](const std::string& message) {
+        if (out_err) *out_err = message;
+        return false;
+    };
+    // The picker also indexes project and team files, including writable network shares.
+    // Neither their source paths nor paths supplied by imported database rows establish ownership.
+    if (recCopy.source_kind != "builtin" && recCopy.source_kind != "user" &&
+        recCopy.source_kind != "lcsc" && recCopy.source_kind != "ai")
+        return fail("工程或团队封装只读，请在来源库管理");
+    if (lib_root.empty()) return fail("未指定全局库目录，无法安全删除");
+
+    const auto& fpid = recCopy.kicad_fpid;
+    const auto colon = fpid.find(':');
+    const auto nick = colon == std::string::npos ? StandardFpLibNickForFamily(recCopy.package_family)
+                                                  : fpid.substr(0, colon);
+    const auto stem = colon == std::string::npos ? recCopy.footprint_id : fpid.substr(colon + 1);
+    auto validName = [](const std::string& s) {
+        return !s.empty() && s != "." && s != ".." && s.find_first_of("/\\:") == std::string::npos;
+    };
+    if (!validName(nick) || !validName(stem)) return fail("封装标识无效");
+    std::error_code ec;
+    const auto root = fs::canonical(lib_root, ec);
+    if (ec) return fail("无法访问全局库目录");
+    const auto pretty = root / "footprints" / fs::u8path(nick + ".pretty");
+    const auto expected = pretty / fs::u8path(stem + ".kicad_mod");
+    const auto source = recCopy.disk_mod_path.empty() ? expected : recCopy.disk_mod_path;
+    const auto actual = fs::weakly_canonical(source, ec);
+    if (ec || actual != expected || fs::is_symlink(fs::symlink_status(source, ec)))
+        return fail("封装路径与全局库不一致，拒绝删除");
+    const bool exists = fs::exists(expected, ec);
+    if (ec || (exists && !fs::is_regular_file(expected, ec)))
+        return fail("无法核实封装文件");
+    fs::path backup;
+    if (exists)
     {
-        (void)recordDeletedBuiltinLocked("footprint", tombFpId);
+        const auto bin = root / ".removed-footprints";
+        fs::create_directories(bin, ec);
+        if (ec || fs::canonical(bin, ec) != bin || ec) return fail("库回收目录不可用");
+        const auto token = std::chrono::system_clock::now().time_since_epoch().count();
+        const auto folder = bin / fs::u8path(std::to_string(token) + "-" + nick + ".bak");
+        if (!fs::create_directory(folder, ec)) return fail("无法创建独立回收目录");
+        backup = folder / expected.filename();
+        fs::rename(expected, backup, ec);
+        if (ec) return fail("无法移入回收目录，文件可能正在使用: " + ec.message());
     }
 
-    // Delete the actual .kicad_mod file on disk if located
-    std::filesystem::path modPath = recCopy.disk_mod_path;
-    std::error_code       ec;
-    if ((modPath.empty() || !std::filesystem::is_regular_file(modPath, ec)) && !lib_root.empty())
+    // Keep the tombstone and catalogue row in one transaction. On failure restore the
+    // original file before releasing the lock. A successful removal retains a recoverable copy.
+    const auto tombKey = std::make_pair(std::string("footprint"), ToLowerAscii(TrimAscii(tombFpId)));
+    const bool hadTomb = m_deletedBuiltins.count(tombKey) != 0;
+    bool ok = false;
+    std::string error;
+#if defined(LIXTEEN_HAS_SQLITE3)
+    auto* sql = static_cast<sqlite3*>(m_sqlite);
+    if (sql && sqlite3_exec(sql, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK)
     {
-        std::string libNick;
-        std::string fpStem = recCopy.footprint_id;
-        if (const std::size_t col = recCopy.kicad_fpid.find(':'); col != std::string::npos)
+        ok = (!isBuiltinFp || recordDeletedBuiltinLocked("footprint", tombFpId)) &&
+             deleteFootprintRow(recCopy.footprint_id, &error) &&
+             sqlite3_exec(sql, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (!ok)
         {
-            libNick = recCopy.kicad_fpid.substr(0, col);
-            fpStem  = recCopy.kicad_fpid.substr(col + 1);
+            if (error.empty()) error = sqlite3_errmsg(sql);
+            sqlite3_exec(sql, "ROLLBACK", nullptr, nullptr, nullptr);
         }
-        else
-        {
-            libNick = StandardFpLibNickForFamily(recCopy.package_family);
-        }
-        const auto cand = lib_root / "footprints" / (libNick + ".pretty") / (fpStem + ".kicad_mod");
-        if (std::filesystem::is_regular_file(cand, ec)) modPath = cand;
     }
-    if (!modPath.empty() && std::filesystem::is_regular_file(modPath, ec))
-    {
-        std::filesystem::remove(modPath, ec);
-    }
-
+    if (ok) m_footprints.erase(it);
+#else
+    const auto index = std::distance(m_footprints.begin(), it);
     m_footprints.erase(it);
-    m_lastGlobalScanTime         = {};
+    ok = (!isBuiltinFp || recordDeletedBuiltinLocked("footprint", tombFpId)) &&
+         deleteFootprintRow(recCopy.footprint_id, &error);
+    if (!ok) m_footprints.insert(m_footprints.begin() + index, recCopy);
+#endif
+    if (!ok)
+    {
+        if (!hadTomb) m_deletedBuiltins.erase(tombKey);
+        if (exists)
+        {
+            fs::rename(backup, expected, ec);
+            if (ec) return fail("目录记录回滚，文件保留于 " + PathToUtf8String(backup));
+        }
+        return fail("封装删除未提交，原文件已保留: " + error);
+    }
+    m_lastGlobalScanTime = {};
     m_lastExternalPrettyScanTime = {};
     invalidateReuseCacheLocked();
-    return deleteFootprintRow(recCopy.footprint_id, out_err);
+    return true;
 }
 
 bool PartsDatabase::UpdatePartMarketInfo(std::string_view part_id,
@@ -1646,6 +1761,7 @@ bool PartsDatabase::upsertCustomFootprintLocked(const FootprintRecord& rec, std:
         return false;
     }
     FootprintRecord clean = rec;
+    if (clean.verify_status != "error") clean.verify_status = "unverified";
     if (clean.source_kind.empty() || clean.source_kind == "builtin")
     {
         clean.source_kind = "user";
@@ -1679,6 +1795,11 @@ bool PartsDatabase::upsertCustomFootprintLocked(const FootprintRecord& rec, std:
     }
 
     clean.updated_at_epoch = NowUnixSeconds();
+    if (!revokeReviewLocked('f',clean.footprint_id,"新增或变更"))
+    {
+        if (out_err) *out_err="无法撤销旧认证";
+        return false;
+    }
     auto it = std::find_if(m_footprints.begin(), m_footprints.end(),
                            [&](const FootprintRecord& f) { return ToLowerAscii(f.footprint_id) == ToLowerAscii(clean.footprint_id); });
     if (it != m_footprints.end())
@@ -1700,7 +1821,11 @@ bool PartsDatabase::upsertCustomFootprintLocked(const FootprintRecord& rec, std:
     m_lastGlobalScanTime         = {};
     m_lastExternalPrettyScanTime = {};
     invalidateReuseCacheLocked();
-    return persistFootprintRow(clean, out_err);
+    if (!persistFootprintRow(clean, out_err)) return false;
+    reviewBindingsLocked('f',clean.footprint_id);
+    if (!clean.kicad_fpid.empty() && clean.kicad_fpid!=clean.footprint_id)
+        reviewBindingsLocked('f',clean.kicad_fpid);
+    return true;
 }
 
 bool PartsDatabase::UpsertCustomPart(const PartRecord& rec, std::string* out_err)
@@ -1717,6 +1842,8 @@ bool PartsDatabase::upsertCustomPartLocked(const PartRecord& rec, std::string* o
         return false;
     }
     PartRecord clean       = rec;
+    if (clean.verify_status != "error") clean.verify_status = "unverified";
+    if (TrimAscii(clean.footprint_id).empty()) clean.verify_status = "error";
     clean.is_user_custom   = true;
     clean.updated_at_epoch = NowUnixSeconds();
     if (clean.sync_source.empty() || clean.sync_source == "builtin")
@@ -1740,6 +1867,11 @@ bool PartsDatabase::upsertCustomPartLocked(const PartRecord& rec, std::string* o
     }
     PopulatePartIndexedParameters(clean);
 
+    if (!revokeReviewLocked('p',clean.part_id,"新增或变更"))
+    {
+        if (out_err) *out_err="无法撤销旧认证";
+        return false;
+    }
     auto it = std::find_if(m_parts.begin(), m_parts.end(),
                            [&](const PartRecord& p) { return ToLowerAscii(p.part_id) == ToLowerAscii(clean.part_id); });
     if (it != m_parts.end())
@@ -1754,7 +1886,10 @@ bool PartsDatabase::upsertCustomPartLocked(const PartRecord& rec, std::string* o
     }
     clearDeletedBuiltinLocked("part", clean.part_id);
     invalidateReuseCacheLocked();
-    return persistPartRow(clean, out_err);
+    if (!persistPartRow(clean, out_err)) return false;
+    if (!clean.symbol_lib_id.empty() && !clean.footprint_id.empty() && clean.verify_status!="error")
+        (void)reviewLocked(clean,true,nullptr);
+    return true;
 }
 
 SchematicSyncEvaluation PartsDatabase::EvaluateSchematicSyncStatus(const SchematicComponentSyncInput& input) const
@@ -1966,6 +2101,7 @@ bool PartsDatabase::DeleteCustomPart(std::string_view part_id, std::string* out_
         if (out_err) *out_err = "未找到目标器件记录";
         return false;
     }
+    if (!revokeReviewLocked('p',it->part_id,"删除")) return false;
     const std::string exactId  = it->part_id;
     bool              wasBuilt = !it->is_user_custom;
     if (!wasBuilt)
@@ -2096,6 +2232,10 @@ bool PartsDatabase::RestoreAllDeletedBuiltins(const std::filesystem::path& lib_r
 
     seedCategoriesIntoMemoryAndDb();
     seedBuiltinsIntoMemoryAndDb();
+    loadSymbolPreferencesLocked();
+    for (auto& p : m_parts) if (p.verify_status!="error") p.verify_status="unverified";
+    for (auto& s : m_symbols) if (s.verify_status!="error") s.verify_status="unverified";
+    for (auto& f : m_footprints) if (f.verify_status!="error") f.verify_status="unverified";
     syncPartHeightsFromFootprintsLocked();
     seedPrimaryAlternatesIfEmpty();
     m_lastGlobalScanTime         = {};
@@ -2128,15 +2268,16 @@ bool PartsDatabase::SetPartVerifyStatus(std::string_view part_id,
     std::unique_lock<std::shared_mutex> lk(m_mutex);
     const std::string low = ToLowerAscii(TrimAscii(part_id));
     const std::string st  = ToLowerAscii(TrimAscii(verify_status));
-    if (st != "verified" && st != "unverified" && st != "error")
+    if (st != "unverified" && st != "error")
     {
-        if (out_err) *out_err = "无效校验状态";
+        if (out_err) *out_err = "只有逐级认证至 L4 才能进入正式库";
         return false;
     }
     for (auto& p : m_parts)
     {
         if (ToLowerAscii(p.part_id) == low)
         {
+            if (!revokeReviewLocked('p',p.part_id,"手工退回")) return false;
             p.verify_status    = st;
             p.verified_note    = TrimAscii(verified_note);
             p.updated_at_epoch = NowUnixSeconds();
@@ -2155,15 +2296,16 @@ bool PartsDatabase::SetSymbolVerifyStatus(std::string_view symbol_id,
     std::unique_lock<std::shared_mutex> lk(m_mutex);
     const std::string low = ToLowerAscii(TrimAscii(symbol_id));
     const std::string st  = ToLowerAscii(TrimAscii(verify_status));
-    if (st != "verified" && st != "unverified" && st != "error")
+    if (st != "unverified" && st != "error")
     {
-        if (out_err) *out_err = "无效校验状态";
+        if (out_err) *out_err = "只有逐级认证至 L4 才能进入正式库";
         return false;
     }
     for (auto& s : m_symbols)
     {
         if (ToLowerAscii(s.symbol_id) == low || ToLowerAscii(s.symbol_name) == low)
         {
+            if (!revokeReviewLocked('s',s.symbol_id,"手工退回")) return false;
             s.verify_status    = st;
             s.verified_note    = TrimAscii(verified_note);
             s.updated_at_epoch = NowUnixSeconds();
@@ -2182,15 +2324,16 @@ bool PartsDatabase::SetFootprintVerifyStatus(std::string_view footprint_id,
     std::unique_lock<std::shared_mutex> lk(m_mutex);
     const std::string low = ToLowerAscii(TrimAscii(footprint_id));
     const std::string st  = ToLowerAscii(TrimAscii(verify_status));
-    if (st != "verified" && st != "unverified" && st != "error")
+    if (st != "unverified" && st != "error")
     {
-        if (out_err) *out_err = "无效校验状态";
+        if (out_err) *out_err = "只有逐级认证至 L4 才能进入正式库";
         return false;
     }
     for (auto& f : m_footprints)
     {
         if (ToLowerAscii(f.footprint_id) == low || ToLowerAscii(f.kicad_fpid) == low)
         {
+            if (!revokeReviewLocked('f',f.footprint_id,"手工退回")) return false;
             f.verify_status    = st;
             f.verified_note    = TrimAscii(verified_note);
             f.updated_at_epoch = NowUnixSeconds();
@@ -2415,7 +2558,8 @@ void PartsDatabase::syncPartHeightsFromFootprintsLocked()
     for (auto& p : m_parts)
     {
         if (p.height_mm > 0.0) continue;
-        if (const FootprintRecord* fp = findFootprintLocked(p.footprint_id); fp && fp->body_z_mm > 0.0)
+        const auto links=resourcesLocked(p,false);
+        if (const FootprintRecord* fp = findFootprintLocked(links.active()?links.originalFootprint:p.footprint_id); fp && fp->body_z_mm > 0.0)
         {
             p.height_mm = fp->body_z_mm;
         }

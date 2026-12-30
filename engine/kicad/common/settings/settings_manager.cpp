@@ -1081,13 +1081,14 @@ bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive )
 
     bool success = loadProjectFile( *project );
 
-    if( success )
-    {
+    // An active project is registered and notified even when its settings
+    // fall back to defaults (e.g. no meta.version). Transfer our lock before
+    // ProjectChanged() can try to acquire the same file a second time.
+    if( success || ( aSetActive && !fullPath.empty() ) )
         project->SetReadOnly( !lockFile.Valid() || project->GetProjectFile().IsReadOnly() );
 
-        if( lockFile && aSetActive )
-            project->SetProjectLock( new LOCKFILE( std::move( lockFile ) ) );
-    }
+    if( aSetActive && lockFile.Valid() )
+        project->SetProjectLock( new LOCKFILE( std::move( lockFile ) ) );
 
     m_projects_list.push_back( std::move( project ) );
     m_projects[fullPath] = m_projects_list.back().get();

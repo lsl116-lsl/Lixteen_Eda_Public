@@ -4,11 +4,15 @@
 #include "lixteen/library/library_quality_auditor.h"
 #include "lixteen/library/parts_database.h"
 
+#include <functional>
+#include <memory>
 #include <wx/bitmap.h>
 #include <wx/panel.h>
+#include <wx/scrolwin.h>
 #include <wx/timer.h>
 
 #include <array>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +21,21 @@ class wxGraphicsContext;
 
 namespace lixteen::wb
 {
+// Only disambiguate size-only names. Do not rewrite BOM codes, FPIDs or locked bindings.
+inline std::string FootprintTitle(const library::FootprintRecord& fp)
+{
+    const auto& code = fp.standard_code;
+    const auto& id = fp.footprint_id;
+    if (code.empty()) return id;
+    if (code.find_first_not_of("0123456789") == std::string::npos)
+    {
+        for (const char* prefix : { "R_", "C_", "L_", "LED_", "R_Jumper_" })
+            if (id.starts_with(prefix)) return id;
+    }
+    return code;
+}
+
+
 
 // ============================================================================
 // Clean Part Display Formatting & Structured Categorized Spec Helpers
@@ -71,10 +90,17 @@ public:
 
     void SetData(const library::FootprintRecord*          aRec,
                  const library::FootprintPreviewGeometry& aGeom);
-    void SetPartContext(const library::PartRecord* aPart);
+    void SetPartContext(const library::PartRecord* aPart,const library::PartsDatabase* db=nullptr);
+    static void QueueModelTask(std::function<void()> task);
 
     void SetView3D(bool aEnable3D);
     bool IsView3D() const { return m_view3D; }
+    std::string PreviewPartId() const;
+    double PreviewMountedHeightMm() const;
+    const std::filesystem::path& PreviewModelPath() const { return m_rec.model_3d_path; }
+    bool HasModelMesh() const { return m_loadedMeshValid && !m_loadedMeshFaces.empty(); }
+    std::size_t MeshFaceCount() const { return m_loadedMeshFaces.size(); }
+    const std::string& HighlightedPad() const { return m_highlightPadNum; }
     void SetRotation3D(double aYawDeg, double aPitchDeg, double aZoom = 1.0);
     void Reset3DView();
     void Reset2DView();
@@ -94,7 +120,13 @@ private:
         wxColour              color;
     };
 
+    struct SupplierPreview;
+    std::shared_ptr<SupplierPreview> m_supplier;
+    wxTimer m_supplierTimer;
+    void checkSupplierModel();
     void loadExternal3dMeshIfNeeded();
+    void parsePreviewMesh(const std::string& txt, const std::filesystem::path& meshPath,
+                          bool step, bool companion, bool fromStep);
     void onPaint(wxPaintEvent&);
     void onLeftDown(wxMouseEvent& aEvt);
     void onLeftUp(wxMouseEvent& aEvt);
@@ -142,6 +174,7 @@ private:
     std::string                 m_loadedMeshPath;
     std::vector<LoadedMeshFace> m_loadedMeshFaces;
     bool                        m_loadedMeshValid = false;
+    bool                        m_loadedFromStep = false;
     double                      m_loadedMeshMinZ  = 0.0;
     double                      m_loadedMeshMaxZ  = 0.0;
     double                      m_loadedMeshSpan  = 2.0;
@@ -231,6 +264,7 @@ public:
 
     const std::vector<std::string>& UnitNames() const { return m_spec.unit_names; }
     int                             MaxUnits() const { return m_maxUnits; }
+    const std::string&              HighlightedPin() const { return m_highlightPinNum; }
     bool                            HasRealDiskGeometry() const { return m_hasRealGeom; }
     void                            ResetView();
     void                            SetHighlightedPinNumber(const std::string& aPinNum);
@@ -283,7 +317,7 @@ private:
 // ============================================================================
 // Categorized 2-Column Structured Specification Cards Panel
 // ============================================================================
-class StructuredSpecPanel : public wxPanel
+class StructuredSpecPanel : public wxScrolledWindow
 {
 public:
     StructuredSpecPanel(wxWindow* aParent, bool aDark, bool aCompact = false);
@@ -293,16 +327,10 @@ public:
 
 private:
     void onPaint(wxPaintEvent&);
-    void invalidateFrameCache();
-
-    bool                     m_dark    = true;
-    bool                     m_compact = false;
+    bool m_dark = true;
+    bool m_compact = false;
     std::vector<SpecSection> m_sections;
-    std::string              m_emptyText;
-    wxBitmap                 m_frameCache;
-    bool                     m_frameCacheDirty   = true;
-    long long                m_lastVectorPaintMs = 0;
-    wxTimer                  m_resizeSettleTimer;
+    std::vector<std::pair<wxRect, wxString>> m_tips;
 };
 
 }  // namespace lixteen::wb

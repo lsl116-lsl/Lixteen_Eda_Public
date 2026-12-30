@@ -366,7 +366,7 @@ LIXTEEN_FOOTPRINT_WIZARD_DIALOG::LIXTEEN_FOOTPRINT_WIZARD_DIALOG(
     m_archCard = new MacCardPanel(m_leftScroll, 10);
     {
         auto* cs = new wxBoxSizer(wxVERTICAL);
-        auto* sec1 = new wxStaticText(m_archCard, wxID_ANY, wxString::FromUTF8("1. 封装原型与 IPC-7351 密度等级"));
+        auto* sec1 = new wxStaticText(m_archCard, wxID_ANY, wxString::FromUTF8("1. 封装原型与 IPC-7351 版本"));
         wxFont sf = sec1->GetFont();
         sf.SetWeight(wxFONTWEIGHT_BOLD);
         sec1->SetFont(sf);
@@ -429,23 +429,8 @@ LIXTEEN_FOOTPRINT_WIZARD_DIALOG::LIXTEEN_FOOTPRINT_WIZARD_DIALOG(
         }
         cs->Add(m_irregRowPanel, 0, wxEXPAND | wxBOTTOM, FromDIP(6));
 
-        // Keep the density and revision choices readable at larger UI scales.
+        // Use a single nominal land pattern at every revision.
         auto* denRow = new wxBoxSizer(wxVERTICAL);
-        m_densitySeg = new MacSegmentedControl(
-            m_archCard, wxID_ANY,
-            {
-                {MacIconId::None, wxString::FromUTF8("L 紧凑"), wxString::FromUTF8("IPC Level C: 高密度便携板")},
-                {MacIconId::None, wxString::FromUTF8("N 标准"), wxString::FromUTF8("IPC Level B: 通用标准焊盘（推荐）")},
-                {MacIconId::None, wxString::FromUTF8("M 强焊"), wxString::FromUTF8("IPC Level A: 高可靠/手工易焊")},
-            });
-        m_densitySeg->SetSegmentMetricsDip(64, 26);
-        m_densitySeg->SetSelectedIndex(1);
-        m_densitySeg->SetOnChanged([this](int idx) {
-            SetDensity(idx == 0 ? library::IpcDensityLevel::Least
-                                : (idx == 2 ? library::IpcDensityLevel::Most : library::IpcDensityLevel::Nominal));
-        });
-        denRow->Add(m_densitySeg, 0, wxEXPAND | wxBOTTOM, FromDIP(4));
-
         m_revSeg = new MacSegmentedControl(
             m_archCard, wxID_ANY,
             {
@@ -680,7 +665,7 @@ void LIXTEEN_FOOTPRINT_WIZARD_DIALOG::SelectArchetype(library::IpcPackageArchety
 
 void LIXTEEN_FOOTPRINT_WIZARD_DIALOG::SetDensity(library::IpcDensityLevel aDensity)
 {
-    m_params.density = aDensity;
+    m_params.density = library::IpcDensityLevel::Nominal;
     if (m_densitySeg) m_densitySeg->SetSelectedIndex(static_cast<int>(aDensity));
     recomputeAndRefreshPreview();
 }
@@ -688,6 +673,7 @@ void LIXTEEN_FOOTPRINT_WIZARD_DIALOG::SetDensity(library::IpcDensityLevel aDensi
 void LIXTEEN_FOOTPRINT_WIZARD_DIALOG::SetParams(const library::IpcFootprintParams& aParams)
 {
     m_params = aParams;
+    m_params.density = library::IpcDensityLevel::Nominal;
     loadParamsIntoControls(m_params);
     updateContextualFieldVisibility();
     recomputeAndRefreshPreview();
@@ -791,6 +777,15 @@ void LIXTEEN_FOOTPRINT_WIZARD_DIALOG::recomputeAndRefreshPreview()
 {
     const library::IpcFootprintParams cur = readParamsFromControls();
     m_lastResult = library::ComputeIpc7351Footprint(cur);
+    if (m_generateBtn)
+    {
+        const bool paired = cur.conn_rows == 2 &&
+            (cur.archetype == library::IpcPackageArchetype::ConnectorTht ||
+             cur.archetype == library::IpcPackageArchetype::ConnectorSmd);
+        m_generateBtn->SetLabel(Wx(paired ? "生成配套符号、封装与 3D" : "一键生成封装 + 3D 模型并入库"));
+        m_generateBtn->Enable(m_lastResult.ok);
+        if (!m_lastResult.ok) m_lastResult.warnings.insert(m_lastResult.warnings.begin(), m_lastResult.error);
+    }
 
     if (m_previewCanvas) m_previewCanvas->SetData(cur, m_lastResult);
 
@@ -805,7 +800,9 @@ void LIXTEEN_FOOTPRINT_WIZARD_DIALOG::recomputeAndRefreshPreview()
 
     if (m_resolvedNameLbl)
     {
-        m_resolvedNameLbl->SetLabel(Wx("封装标准名：" + m_lastResult.resolved_name));
+        const bool paired = cur.conn_rows == 2 && m_lastResult.package_family == "connector";
+        m_resolvedNameLbl->SetLabel(Wx((paired ? "左奇右偶 · 同号配对　" : "封装标准名：") +
+                                       m_lastResult.resolved_name));
     }
     if (m_metricsLbl)
     {

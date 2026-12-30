@@ -952,13 +952,9 @@ PadArrayResult GenerateMultiSidePadArray(const PadArraySpec& aSpec)
 std::vector<PadstackPreset> BuiltinPadstackPresets()
 {
     return {
-        {"SMD_0201_HD", "0201 高密贴片 (0.32×0.36)", "SMD", 0.32, 0.36, 0.0, 0.0, false, false, 0.25, 0.04, 1.0, 0.56},
         {"SMD_0402_N", "0402 标准贴片 (0.55×0.60)", "SMD", 0.55, 0.60, 0.0, 0.0, false, false, 0.25, 0.05, 1.0, 0.95},
-        {"SMD_0402_HD", "0402 高密贴片 (0.48×0.52)", "SMD", 0.48, 0.52, 0.0, 0.0, false, false, 0.25, 0.04, 1.0, 0.88},
         {"SMD_0603_N", "0603 标准贴片 (0.85×0.95)", "SMD", 0.85, 0.95, 0.0, 0.0, false, false, 0.25, 0.05, 1.0, 1.60},
         {"SMD_QFN_P05_N", "QFN 0.5mm 标准 (0.28×0.85)", "QFN", 0.28, 0.85, 0.0, 0.0, false, false, 0.25, 0.05, 1.0, 0.50},
-        {"SMD_QFN_P05_HD", "QFN 0.5mm 高密 (0.24×0.72)", "QFN", 0.24, 0.72, 0.0, 0.0, false, false, 0.25, 0.05, 1.0, 0.50},
-        {"SMD_QFN_P04_HD", "QFN 0.4mm 高密 (0.21×0.70)", "QFN", 0.21, 0.70, 0.0, 0.0, false, false, 0.25, 0.04, 1.0, 0.40},
         {"SMD_SOP_P127", "SOP 1.27mm 标准 (0.62×1.55)", "SMD", 0.62, 1.55, 0.0, 0.0, false, false, 0.25, 0.05, 1.0, 1.27},
         {"SMD_BGA_080_NSMD", "BGA 0.8mm NSMD (Ø0.40)", "BGA", 0.40, 0.40, 0.0, 0.0, true, false, 0.0, 0.05, 1.0, 0.80},
         {"SMD_BGA_065_NSMD", "BGA 0.65mm NSMD (Ø0.32)", "BGA", 0.32, 0.32, 0.0, 0.0, true, false, 0.0, 0.05, 1.0, 0.65},
@@ -1442,7 +1438,7 @@ std::vector<SymbolPinRecord> GenerateBatchSymbolPins(const BatchPinPlaceSpec& aS
             rec.side            = side;
             rec.group           = aSpec.diff_pair_mode ? "Diff" : "Bus";
             rec.unit            = std::max(1, aSpec.unit);
-            rec.length_mm       = aSpec.pin_length_mm > 0.5 ? aSpec.pin_length_mm : 2.54;
+            rec.length_mm       = aSpec.pin_length_mm > 0.5 ? aSpec.pin_length_mm : kDefaultPinLengthMm;
             rec.active_low      = LooksLikeActiveLowName(nm);
             rec.x_mm            = 0.0;
             rec.y_mm            = Round3(static_cast<double>(seqIdx) * grid);

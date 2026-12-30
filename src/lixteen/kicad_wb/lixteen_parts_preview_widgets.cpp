@@ -2,12 +2,23 @@
 #include "kicad_wb/parts_db/parts_preview_internal.h"
 #include "kicad_wb/lixteen_mac_widgets.h"
 #include "lixteen/util/fs.h"
+#include "lixteen/library/library_quality_auditor.h"
+#include "library/step_geometry.h"
+#include "library/lcsc_model.h"
+#include "library/stock_part_binding.h"
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <thread>
 #include "lixteen/util/str.h"
 
 #include <wx/dcbuffer.h>
+#include <lixteen_ui_fonts.h>
 #include <wx/dcclient.h>
 #include <wx/dcmemory.h>
 #include <wx/graphics.h>
+#include <wx/image.h>
+#include <memory>
 #include <wx/time.h>
 
 #include <algorithm>
@@ -122,6 +133,67 @@ struct Quad3D
     double              depth       = 0.0;
     wxColour            shadedCol;
     std::array<wxPoint2DDouble, 4> screenPts;
+};
+
+// A pin can cross the housing's entire Z range. Sorting triangles by their
+// average depth shows the buried part of the pin through the opaque housing.
+// Resolve reciprocal depth at each pixel in the small, cached preview bitmap.
+class PreviewDepthBuffer
+{
+    wxImage image;
+    std::vector<float> depth;
+    int width, height;
+public:
+    explicit PreviewDepthBuffer(const wxSize& size) :
+        image(size.x, size.y), depth(static_cast<size_t>(size.x)*size.y, 0.0f),
+        width(size.x), height(size.y)
+    {
+        image.InitAlpha();
+        std::fill_n(image.GetAlpha(), depth.size(), 0);
+    }
+
+    void Draw(const Quad3D& face, const std::array<Vec3, 4>& camera, double distance)
+    {
+        const auto& p = face.screenPts;
+        auto x = [&](int i) { return p[i].m_x; };
+        auto y = [&](int i) { return p[i].m_y; };
+        const double ax = x(1)-x(0), ay = y(1)-y(0);
+        const double bx = x(2)-x(0), by = y(2)-y(0);
+        const double det = ax*by-ay*bx;
+        if (!std::isfinite(det) || std::abs(det) < 1e-8) return;
+        auto clipped = [](double value, int bound) {
+            return static_cast<int>(std::clamp(value,0.0,static_cast<double>(bound-1)));
+        };
+        const int left = clipped((std::min)({x(0),x(1),x(2)}), width);
+        const int right = clipped((std::max)({x(0),x(1),x(2)}), width);
+        const int top = clipped((std::min)({y(0),y(1),y(2)}), height);
+        const int bottom = clipped((std::max)({y(0),y(1),y(2)}), height);
+        double z[3];
+        for (int i=0; i<3; ++i) z[i] = 1.0/(std::max)(1.0, distance-camera[i].z);
+        for (int row=top; row<=bottom; ++row)
+        {
+            for (int col=left; col<=right; ++col)
+            {
+                const double dx = col+.5-x(0), dy = row+.5-y(0);
+                const double u = (dx*by-dy*bx)/det, v = (dy*ax-dx*ay)/det;
+                if (u < -1e-7 || v < -1e-7 || u+v > 1.0000001) continue;
+                const auto d = static_cast<float>(z[0]+u*(z[1]-z[0])+v*(z[2]-z[0]));
+                const auto k = static_cast<size_t>(row)*width+col;
+                if (d <= depth[k]) continue;
+                depth[k] = d;
+                auto pixel = image.GetData()+3*k;
+                pixel[0] = face.shadedCol.Red();
+                pixel[1] = face.shadedCol.Green();
+                pixel[2] = face.shadedCol.Blue();
+                image.GetAlpha()[k] = 255;
+            }
+        }
+    }
+
+    void Paint(wxGraphicsContext& gc, const wxSize& sz)
+    {
+        gc.DrawBitmap(wxBitmap(image), 0, 0, sz.x, sz.y);
+    }
 };
 
 void AddBoxQuads(std::vector<Quad3D>& out,
@@ -518,7 +590,7 @@ std::vector<SpecSection> BuildPartStructuredSpecs(const library::PartRecord&    
 std::vector<CategorySubOption> GetSubCategoriesForMajorCategory(const std::string& aCategory)
 {
     if (aCategory == "resistor")
-        return {{"", "全部电阻"}, {"r_1pct", "1% 精密"}, {"r_0r", "0Ω 跳线"}, {"r_0402", "高密 0402"}};
+        return {{"", "全部电阻"}, {"r_1pct", "1% 精密"}, {"r_0r", "0Ω 跳线"}, {"r_0402", "0402 电阻"}};
     if (aCategory == "capacitor")
         return {{"", "全部电容"}, {"c_x7r", "X7R 去耦"}, {"c_x5r", "X5R 储能"}, {"c_c0g", "C0G 晶振"}};
     if (aCategory == "inductor")
@@ -624,12 +696,107 @@ bool MatchesPartSubCategory(const library::PartRecord& aPart,
 // ============================================================================
 // FootprintPreviewCanvas — 2D Pad + Interactive Drag-to-Rotate 3D Package
 // ============================================================================
+namespace
+{
+// One CAD request at a time. A discarded selection never posts an event to a
+// destroyed window. The worker handles only value objects, no wxWidgets calls.
+class ModelPreviewWorker
+{
+    std::mutex mutex;
+    std::condition_variable_any ready;
+    std::deque<std::function<void()>> queue;
+    std::jthread thread{[this](std::stop_token stop) {
+        while (!stop.stop_requested())
+        {
+            std::unique_lock lock(mutex);
+            if (!ready.wait(lock,stop,[&]{return !queue.empty();})) break;
+            auto run=std::move(queue.front());
+            queue.pop_front();
+            lock.unlock();
+            run();
+        }
+    }};
+public:
+    void enqueue(std::function<void()> run)
+    {
+        std::lock_guard lock(mutex);
+        queue.push_back(std::move(run));
+        ready.notify_one();
+    }
+};
+}
+
+struct FootprintPreviewCanvas::SupplierPreview
+{
+    library::PartRecord part;
+    library::DeviceResources choice;
+    std::future<library::SupplierModel> request;
+    library::SupplierSeat seat;
+    std::string status;
+    bool loaded=false;
+};
+
+void FootprintPreviewCanvas::QueueModelTask(std::function<void()> task)
+{
+    static ModelPreviewWorker worker;
+    worker.enqueue(std::move(task));
+}
+
+void FootprintPreviewCanvas::checkSupplierModel()
+{
+    const auto ticket=m_supplier;
+    if (!ticket || ticket->loaded || !m_hasRec || !m_view3D || !IsShownOnScreen() ||
+        !library::CanFetchSupplierModel(ticket->part,m_rec)) return;
+    if (!ticket->request.valid())
+    {
+        auto task=std::make_shared<std::packaged_task<library::SupplierModel()>>(
+            [weak=std::weak_ptr<SupplierPreview>(ticket), fp=m_rec] {
+                const auto job=weak.lock();
+                if (!job) return library::SupplierModel{};
+                return library::FetchSupplierModel(job->part,fp);
+            });
+        ticket->status="正在获取立创原模";
+        ticket->request=task->get_future();
+        QueueModelTask([task]{(*task)();});
+        invalidateFrameCache();
+    }
+    if (ticket->request.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+    {
+        m_supplierTimer.StartOnce(160);
+        return;
+    }
+    try
+    {
+        const auto result=ticket->request.get();
+        ticket->status=result.status;
+        if (!result.file.empty())
+        {
+            m_rec.model_3d_path=result.file;
+            ticket->seat=library::SupplierSeatFor(ticket->part,m_rec,result);
+            m_rec.body_z_mm=ticket->seat.known() ? ticket->seat.height : result.top;
+            ticket->loaded=true;
+            m_loadedMeshPath.clear();
+            loadExternal3dMeshIfNeeded();
+            if (!m_loadedMeshValid) { ticket->status="原模预览失败"; ticket->loaded=false; }
+        }
+    }
+    catch (...) { ticket->status="立创模型获取失败"; }
+    invalidateFrameCache();
+}
+
 FootprintPreviewCanvas::FootprintPreviewCanvas(wxWindow* aParent, int aHeightDip, bool aDark, bool aCompact)
     : wxPanel(aParent, wxID_ANY, wxDefaultPosition, wxSize(-1, aHeightDip), wxNO_BORDER | wxFULL_REPAINT_ON_RESIZE)
+    , m_supplierTimer(this)
     , m_dark(aDark)
     , m_compact(aCompact)
     , m_resizeSettleTimer(this)
 {
+    Bind(wxEVT_TIMER,[this](wxTimerEvent&){checkSupplierModel();},m_supplierTimer.GetId());
+    Bind(wxEVT_SHOW,[this](wxShowEvent& e){
+        if (e.IsShown() && m_view3D && m_supplier && !m_supplier->loaded)
+            m_supplierTimer.StartOnce(400);
+        e.Skip();
+    });
     SetBackgroundStyle(wxBG_STYLE_PAINT);
     SetMinSize(wxSize(FromDIP(aCompact ? 110 : 260), FromDIP(aHeightDip)));
     Bind(wxEVT_PAINT, &FootprintPreviewCanvas::onPaint, this);
@@ -665,7 +832,69 @@ void FootprintPreviewCanvas::SetData(const library::FootprintRecord*          aR
         m_hasRec = false;
         m_rec    = library::FootprintRecord{};
     }
+    m_supplierTimer.Stop();
+    if (m_supplier)
+    {
+        // Replace the ticket on every data change, even when two models use the same lands.
+        auto next=std::make_shared<SupplierPreview>();
+        next->part=m_supplier->part;
+        next->choice=m_supplier->choice;
+        m_supplier=std::move(next);
+        const auto& choice=m_supplier->choice;
+        if (m_hasRec && choice.active())
+        {
+            m_supplier->loaded=true; // Suppress supplier downloads even if the personal file disappeared.
+            m_rec.model_3d_path=choice.model;
+            m_supplier->status=!choice.problem.empty()?choice.problem:
+                choice.modelHash.empty()?"沿用原模型 · 待复核":"个人 3D · 待复核";
+            m_supplier->seat={"personal",choice.clockwise,choice.x,choice.y,choice.z,choice.top,
+                              library::SeatCheck::Terminals};
+            if (choice.top>0) m_rec.body_z_mm=choice.top;
+        }
+        else if (m_hasRec && library::CanFetchSupplierModel(m_supplier->part,m_rec))
+        {
+            const auto cached=library::CachedSupplierModel(m_supplier->part,m_rec);
+            if (!cached.file.empty())
+            {
+                m_rec.model_3d_path=cached.file;
+                m_supplier->seat=library::SupplierSeatFor(m_supplier->part,m_rec,cached);
+                m_rec.body_z_mm=m_supplier->seat.known() ? m_supplier->seat.height : cached.top;
+                m_supplier->status=cached.status;
+                m_supplier->loaded=true;
+            }
+            else m_rec.model_3d_path=library::stock::PartModel(&m_supplier->part,m_rec);
+            if (m_view3D && !m_supplier->loaded) m_supplierTimer.StartOnce(400);
+        }
+    }
     m_geom   = aGeom;
+    // A model-only change replaces the pose, but not the original SKU's lands.
+    // Match the original-land branch in the project snapshot.
+    bool woundLand = m_supplier && m_supplier->loaded && library::UsesWoundLand(m_supplier->seat);
+    if (m_hasRec && m_supplier && m_supplier->choice.active() &&
+        m_supplier->choice.originalFootprint == m_supplier->part.footprint_id)
+    {
+        const auto prior = library::CachedSupplierModel(m_supplier->part, m_rec);
+        woundLand = prior.file.extension() == ".step" &&
+                    library::UsesWoundLand(library::SupplierSeatFor(m_supplier->part, m_rec, prior));
+    }
+    if (woundLand)
+    {
+        for (auto& pad : m_geom.pads)
+        {
+            pad.x_mm=pad.number=="1" ? -0.89 : 0.89;
+            pad.w_mm=1.02;
+            pad.h_mm=1.78;
+        }
+        m_geom.body_w_mm=m_supplier->part.lcsc_part=="C49816" ? 2.25 : 2.30;
+        m_geom.body_h_mm=m_supplier->part.lcsc_part=="C49816" ? 1.73 : 1.70;
+        m_geom.crtyd_w_mm=3.30;
+        m_geom.crtyd_h_mm=2.28;
+        m_geom.silk_lines={{-1.5,-.99,1.5,-.99},{1.5,-.99,1.5,.99},
+                           {1.5,.99,-1.5,.99},{-1.5,.99,-1.5,-.99}};
+    }
+    m_loadedMeshPath.clear(); // Re-import may have replaced files at the same path.
+    m_loadedMeshValid=false;
+    m_loadedMeshFaces.clear();
     m_zoom2D = 1.0;
     m_pan2DX = 0.0;
     m_pan2DY = 0.0;
@@ -677,11 +906,32 @@ void FootprintPreviewCanvas::SetData(const library::FootprintRecord*          aR
     invalidateFrameCache();
 }
 
-void FootprintPreviewCanvas::SetPartContext(const library::PartRecord* aPart)
+double FootprintPreviewCanvas::PreviewMountedHeightMm() const
+{
+    return m_hasRec && m_supplier && m_supplier->loaded && m_supplier->seat.known()
+        ? m_supplier->seat.height : 0.0;
+}
+
+std::string FootprintPreviewCanvas::PreviewPartId() const
+{
+    return m_supplier && m_hasRec && (m_supplier->choice.active() || library::CanFetchSupplierModel(m_supplier->part, m_rec))
+        ? m_supplier->part.part_id : std::string();
+}
+
+void FootprintPreviewCanvas::SetPartContext(const library::PartRecord* aPart,const library::PartsDatabase* db)
 {
     m_partCategory = aPart ? aPart->category : std::string();
     m_partValue    = aPart ? aPart->value : std::string();
     m_partHeightMm = aPart ? aPart->height_mm : 0.0;
+    m_supplierTimer.Stop();
+    m_supplier.reset();
+    const auto choice=aPart && db?db->ResourcesFor(*aPart):library::DeviceResources{};
+    if (choice.active() || (aPart && (aPart->sync_source=="builtin" || aPart->sync_source=="lcsc") && !aPart->lcsc_part.empty()))
+    {
+        m_supplier=std::make_shared<SupplierPreview>();
+        m_supplier->part=*aPart;
+        m_supplier->choice=choice;
+    }
     invalidateFrameCache();
 }
 
@@ -690,6 +940,8 @@ void FootprintPreviewCanvas::SetView3D(bool aEnable3D)
     if (m_view3D != aEnable3D)
     {
         m_view3D = aEnable3D;
+        m_supplierTimer.Stop();
+        if (m_view3D && m_supplier && !m_supplier->loaded) m_supplierTimer.StartOnce(400);
         if (m_view3D)
         {
             loadExternal3dMeshIfNeeded();
@@ -738,6 +990,20 @@ void FootprintPreviewCanvas::SetHighlightedPadNumber(const std::string& aPadNum)
     }
 }
 
+// Portable pairs have a fixed library namespace, basename and sibling directory.
+// Do not grant arbitrary user STEP files the companion preview path.
+static bool IsPortableHeaderPair(const library::FootprintRecord& record)
+{
+    const auto colon=record.kicad_fpid.find(':');
+    if (colon==std::string::npos) return false;
+    const auto lib=record.kicad_fpid.substr(0,colon);
+    const auto name=record.kicad_fpid.substr(colon+1);
+    if ((lib!="VL_Reviewed" && lib!="VL_Headers") || name!=record.footprint_id) return false;
+    const auto dir=record.disk_mod_path.parent_path();
+    return dir.filename()==lib+".pretty" && record.disk_mod_path.filename()==name+".kicad_mod" &&
+        record.model_3d_path==dir.parent_path()/(lib+".3dshapes")/(name+".step");
+}
+
 void FootprintPreviewCanvas::loadExternal3dMeshIfNeeded()
 {
     const std::string pathStr = m_hasRec ? lixteen::util::PathToUtf8(m_rec.model_3d_path) : std::string();
@@ -746,6 +1012,7 @@ void FootprintPreviewCanvas::loadExternal3dMeshIfNeeded()
     m_loadedMeshPath  = pathStr;
     m_loadedMeshFaces.clear();
     m_loadedMeshValid = false;
+    m_loadedFromStep  = false;
     m_loadedMeshMinZ  = 0.0;
     m_loadedMeshMaxZ  = 0.0;
     m_loadedMeshSpan  = 2.0;
@@ -754,26 +1021,82 @@ void FootprintPreviewCanvas::loadExternal3dMeshIfNeeded()
     std::error_code ec;
     if (!std::filesystem::is_regular_file(m_rec.model_3d_path, ec)) return;
     const std::string ext = LowerAscii(lixteen::util::PathToUtf8(m_rec.model_3d_path.extension()));
-    if (ext != ".wrl") return;
+    // STEP is the manufacturing reference. The importer writes a companion
+    // VRML scene for the interactive preview. Never load an arbitrary namesake.
+    auto meshPath = m_rec.model_3d_path;
+    const bool candidate=m_rec.kicad_fpid.starts_with("VL_Candidate:") &&
+        m_rec.geom_fingerprint.starts_with("candidate/") && meshPath.stem()=="body" &&
+        meshPath.parent_path().parent_path().filename()=="models" &&
+        meshPath.parent_path().parent_path().parent_path()==m_rec.disk_mod_path.parent_path().parent_path();
+    const bool companion = (ext == ".step" || ext == ".stp") &&
+        ((m_supplier && m_supplier->loaded) || candidate || ((m_rec.source_kind == "lcsc" || IsPortableHeaderPair(m_rec)) &&
+        (m_rec.footprint_id.starts_with("HDR_2x") || m_rec.footprint_id.starts_with("SKT_2x"))));
+    const bool step = ext == ".step" || ext == ".stp";
+    if (companion) meshPath.replace_extension(".wrl");
+    if (!step && ext != ".wrl") return;
+    const auto readMesh=[&](const std::filesystem::path& path, std::uintmax_t limit) {
+        if (!std::filesystem::is_regular_file(path,ec) || std::filesystem::file_size(path,ec)>limit)
+            return std::string{};
+        std::ifstream input(path,std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input),{});
+    };
+    // The original STEP is authoritative. OBJ/WRL downloads are optional.
+    // Tessellate in memory without changing the source, its hash or approval.
+    if (!step || companion)
+        parsePreviewMesh(readMesh(meshPath,16u*1024u*1024u), meshPath, step, companion, false);
 
-    // Lightweight VRML2 IndexedFaceSet loader (converts KiCad 0.1-inch units * 2.54 -> mm, capped at 2400 tris)
-    std::ifstream ifs(m_rec.model_3d_path, std::ios::binary);
-    if (!ifs.is_open()) return;
-    const std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (txt.empty() || txt.size() > 16 * 1024 * 1024) return;
+    // A present preview can still be unusable (missing datum, different
+    // dimensions or too many faces). Never relax those checks or truncate
+    // the mesh. Make one independent attempt from the referenced solid.
+    if (step && !m_loadedMeshValid)
+    {
+        const auto solid=readMesh(m_rec.model_3d_path,64u*1024u*1024u);
+        if (!solid.empty())
+            parsePreviewMesh(library::StepPreviewWrl(solid), m_rec.model_3d_path, true, false, true);
+    }
+}
+
+void FootprintPreviewCanvas::parsePreviewMesh(const std::string& txt,
+                                             const std::filesystem::path& meshPath,
+                                             bool step, bool companion, bool fromStep)
+{
+    if (txt.empty() || txt.size()>32u*1024u*1024u) return;
+    if (companion && !fromStep && txt.find("# ViaLeap mechanical envelope") >= 64 &&
+        txt.find("# Lixteen EDA Converted EasyEDA/LCSC") >= 64)
+    {
+        // Earlier StepPreviewWrl output had no provenance comment. Accept its
+        // exact mesh syntax only after comparing with the actual STEP solid.
+        if (!txt.starts_with("#VRML V2.0 utf8\nShape { appearance Appearance { material Material { diffuseColor ") ||
+            txt.find("geometry IndexedFaceSet { solid FALSE coord Coordinate { point [")>256 ||
+            txt.find("Transform")!=std::string::npos) return;
+        const auto a=library::Measure3dModelBoundsMm(m_rec.model_3d_path);
+        const auto b=library::Measure3dModelBoundsMm(meshPath);
+        if (!a.valid || !b.valid || std::abs(a.min_x_mm-b.min_x_mm)>.05 ||
+            std::abs(a.max_x_mm-b.max_x_mm)>.05 || std::abs(a.min_y_mm-b.min_y_mm)>.05 ||
+            std::abs(a.max_y_mm-b.max_y_mm)>.05 || std::abs(a.min_z_mm-b.min_z_mm)>.05 ||
+            std::abs(a.max_z_mm-b.max_z_mm)>.05 || std::abs(a.size_x_mm-b.size_x_mm)>.05 ||
+            std::abs(a.size_y_mm-b.size_y_mm)>.05 || std::abs(a.size_z_mm-b.size_z_mm)>.05) return;
+    }
+    // Supplier meshes for detailed ICs can approach 100k triangles. Keep
+    // the same bounded budget as STEP and reject partial previews below.
+    const bool supplierMesh = m_supplier && m_supplier->loaded;
+    const std::size_t faceLimit = (fromStep || supplierMesh) ? 120000u : companion ? 32000u : 2400u;
 
     std::size_t pos = 0;
     double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
     std::vector<LoadedMeshFace> faces;
     faces.reserve(512);
-    const bool procedural = txt.find("# Lixteen EDA Procedural 3D Model: ") < 64;
+    // Both of our generators emit the same translation-only Transform/Box grammar.
+    // Unrelated WRL scenes and STEP companions still use their existing validation.
+    const bool procedural = txt.find("# Lixteen EDA Procedural 3D Model: ") < 64 ||
+        txt.starts_with("#VRML V2.0 utf8\n# Lixteen EDA IPC-7351 Parametric 3D Model: ");
     auto includeVertex = [&](double x, double y, double z) {
         minX = (std::min)(minX, x); maxX = (std::max)(maxX, x);
         minY = (std::min)(minY, y); maxY = (std::max)(maxY, y);
         minZ = (std::min)(minZ, z); maxZ = (std::max)(maxZ, z);
     };
 
-    while ((pos = txt.find("Shape", pos)) != std::string::npos && faces.size() < 2400)
+    while ((pos = txt.find("Shape", pos)) != std::string::npos && faces.size() < faceLimit)
     {
         const std::size_t shapeStart = pos;
         const std::size_t nextShape = txt.find("Shape", pos + 5);
@@ -827,7 +1150,7 @@ void FootprintPreviewCanvas::loadExternal3dMeshIfNeeded()
                                         {2,6,7,3}, {0,4,6,2}, {1,3,7,5}};
             for (const auto& s : sides)
             {
-                if (faces.size() + 2 > 2400) break;
+                if (faces.size() + 2 > faceLimit) break;
                 faces.push_back({corners[s[0]], corners[s[1]], corners[s[2]], matCol});
                 faces.push_back({corners[s[0]], corners[s[2]], corners[s[3]], matCol});
             }
@@ -870,7 +1193,7 @@ void FootprintPreviewCanvas::loadExternal3dMeshIfNeeded()
             {
                 if (poly.size() >= 3)
                 {
-                    for (std::size_t k = 1; k + 1 < poly.size() && faces.size() < 2400; ++k)
+                    for (std::size_t k = 1; k + 1 < poly.size() && faces.size() < faceLimit; ++k)
                     {
                         const int a = poly[0], b = poly[k], c = poly[k + 1];
                         if (a >= 0 && b >= 0 && c >= 0 &&
@@ -894,20 +1217,36 @@ void FootprintPreviewCanvas::loadExternal3dMeshIfNeeded()
         }
     }
 
+    if ((step || supplierMesh) && faces.size() >= faceLimit) return;
+    const auto seat=supplierMesh && step ? m_supplier->seat : library::SupplierSeat{};
+    if (companion && !fromStep && (m_rec.body_z_mm <= 0 ||
+                      std::abs(m_rec.body_z_mm - maxZ - seat.z) > .1)) return;
     if (faces.size() >= 4 && maxX > minX)
     {
         const double cx = (minX + maxX) * 0.5;
         const double cy = (minY + maxY) * 0.5;
+        // This view orbits the standalone part. Preserve the PCB seating plane
+        // for calibrated companions, including all of the below-board pins.
+        const double datum = seat.known() ? -seat.z : supplierMesh && step
+            ? library::SupplierSeatingPlane(m_rec,minZ,maxZ) : step ? 0.0 : minZ;
+        const double radians=-seat.clockwise*0.017453292519943295;
+        const double ca=std::cos(radians), sa=std::sin(radians);
+        auto place=[&](auto& v) {
+            const double x=v[0],y=v[1];
+            v[0]=x*ca-y*sa+(seat.known() ? seat.x : -cx);
+            v[1]=x*sa+y*ca+(seat.known() ? seat.y : -cy);
+            v[2]-=datum;
+        };
         for (auto& f : faces)
         {
-            f.v0[0] -= cx; f.v0[1] -= cy; f.v0[2] -= minZ;
-            f.v1[0] -= cx; f.v1[1] -= cy; f.v1[2] -= minZ;
-            f.v2[0] -= cx; f.v2[1] -= cy; f.v2[2] -= minZ;
+            place(f.v0); place(f.v1); place(f.v2);
         }
         m_loadedMeshFaces = std::move(faces);
-        m_loadedMeshMinZ  = 0.0;
-        m_loadedMeshMaxZ  = (std::max)(0.2, maxZ - minZ);
-        m_loadedMeshSpan  = (std::max)({maxX - minX, maxY - minY, m_loadedMeshMaxZ, 1.0});
+        m_loadedMeshMinZ  = minZ - datum;
+        m_loadedMeshMaxZ  = seat.known() && seat.height>0 ? seat.height : fromStep ? maxZ - datum :
+                             companion ? m_rec.body_z_mm - datum : (std::max)(0.2, maxZ - minZ);
+        m_loadedMeshSpan  = (std::max)({maxX - minX, maxY - minY, maxZ - minZ, 1.0});
+        m_loadedFromStep  = fromStep;
         m_loadedMeshValid = true;
     }
 }
@@ -1287,9 +1626,12 @@ void FootprintPreviewCanvas::paint2D(wxGraphicsContext& gc, const wxSize& sz, co
     const double clipH = (std::max)(1.0, static_cast<double>(sz.y) - padTop - padBot + FromDIP(4));
     gc.Clip(FromDIP(2), padTop - FromDIP(2), clipW, clipH);
 
-    gc.SetPen(wxPen(wxColour(44, 54, 72), 1.0));
-    gc.StrokeLine(cx, padTop + 3, cx, sz.y - padBot - 3);
-    gc.StrokeLine(padX, cy, sz.x - padX, cy);
+    if (m_showDims)
+    {
+        gc.SetPen(wxPen(wxColour(48, 58, 76), 1));
+        gc.StrokeLine(cx, padTop + 3, cx, sz.y - padBot - 3);
+        gc.StrokeLine(padX, cy, sz.x - padX, cy);
+    }
 
     if (!m_geom.from_real_disk_file && m_geom.crtyd_w_mm > 0.2 && m_geom.crtyd_h_mm > 0.2)
     {
@@ -1303,7 +1645,7 @@ void FootprintPreviewCanvas::paint2D(wxGraphicsContext& gc, const wxSize& sz, co
     if (m_geom.from_real_disk_file && !m_geom.silk_lines.empty())
     {
         // Render authentic F.SilkS segments from the real .kicad_mod file!
-        gc.SetPen(wxPen(wxColour(218, 226, 238), 1.2));
+        gc.SetPen(wxPen(wxColour(226, 232, 242), std::clamp(int(std::round(scale * 0.10)), 1, FromDIP(3))));
         for (const auto& seg : m_geom.silk_lines)
         {
             gc.StrokeLine(toSX(seg[0]), toSY(seg[1]), toSX(seg[2]), toSY(seg[3]));
@@ -1433,7 +1775,7 @@ void FootprintPreviewCanvas::paint2D(wxGraphicsContext& gc, const wxSize& sz, co
     badgeFont.SetPointSize(7);
     badgeFont.SetWeight(wxFONTWEIGHT_SEMIBOLD);
 
-    const std::string codeStr = m_hasRec ? m_rec.standard_code : "2D";
+    const std::string codeStr = m_hasRec ? FootprintTitle(m_rec) : "2D";
     wxString drawCode = wxString::FromUTF8(codeStr);
     const double maxBadgeW = std::max<double>(FromDIP(42), sz.x - FromDIP(m_compact ? 156 : 196));
     double ctw = 0.0, cth = 0.0, ctd = 0.0, cte = 0.0;
@@ -1560,7 +1902,7 @@ void FootprintPreviewCanvas::paint3D(wxGraphicsContext& gc, const wxSize& sz)
     const double pcbH = ch * 0.5 + 0.55;
     if (m_loadedMeshValid && !m_loadedMeshFaces.empty())
     {
-        bz = (std::max)(0.25, m_loadedMeshMaxZ);
+        bz = m_loadedMeshMaxZ;
         for (const auto& mf : m_loadedMeshFaces)
         {
             const Vec3 p0{mf.v0[0], mf.v0[1], mf.v0[2]};
@@ -1837,7 +2179,7 @@ void FootprintPreviewCanvas::paint3D(wxGraphicsContext& gc, const wxSize& sz)
     const double baseSc  = (std::min)(availW, availH) * 0.72 * m_zoom3D / maxSpan;
     const double screenCx = sz.x * 0.5;
     const double screenCy = sz.y * 0.54;
-    const double zCenter  = bz * 0.42;
+    const double zCenter  = m_loadedMeshValid ? (m_loadedMeshMinZ + bz) * .5 : bz * 0.42;
 
     auto toCam = [&](const Vec3& v) -> Vec3 {
         const double zc = v.z - zCenter;
@@ -1872,6 +2214,14 @@ void FootprintPreviewCanvas::paint3D(wxGraphicsContext& gc, const wxSize& sz)
         }
     }
 
+    const bool depthPreview = m_loadedMeshValid &&
+        (m_loadedFromStep || (m_supplier && m_supplier->loaded) || m_rec.source_kind == "lcsc" || IsPortableHeaderPair(m_rec)) &&
+        sz.x > 0 && sz.y > 0 && sz.x <= 2048 && sz.y <= 2048;
+    const int samples = sz.x <= 720 && sz.y <= 720 ? 2 : 1;
+    std::unique_ptr<PreviewDepthBuffer> depth;
+    if (depthPreview)
+        depth = std::make_unique<PreviewDepthBuffer>(wxSize(sz.x*samples, sz.y*samples));
+
     std::vector<Quad3D*> visible;
     visible.reserve(quads.size());
 
@@ -1897,6 +2247,18 @@ void FootprintPreviewCanvas::paint3D(wxGraphicsContext& gc, const wxSize& sz)
         const double diff  = (std::max)(0.0, Dot(nWorld, lightDir));
         const double shade = 0.50 + 0.58 * diff;
         q.shadedCol = ShadeColor(q.baseCol, shade);
+        if (depth)
+        {
+            // A tessellated STEP carries geometry, not a material assignment.
+            // Use neutral lighting rather than inferring metal from its Z.
+            if (m_loadedFromStep)
+                q.shadedCol = ShadeColor(wxColour(157, 175, 194), 0.52 + 0.61 * diff);
+            else if (q.baseCol.Red() < 65 && q.baseCol.Green() < 65 && q.baseCol.Blue() < 65)
+                q.shadedCol = ShadeColor(wxColour(62, 74, 90), 0.62 + 0.65 * std::abs(Dot(nWorld,lightDir)));
+            for (auto& p : q.screenPts) { p.m_x *= samples; p.m_y *= samples; }
+            depth->Draw(q,cpPts,camDist);
+            continue;
+        }
         q.depth     = sumZ * 0.25;
         if (std::isfinite(q.depth)) visible.push_back(&q);
     }
@@ -1923,200 +2285,171 @@ void FootprintPreviewCanvas::paint3D(wxGraphicsContext& gc, const wxSize& sz)
         gc.StrokePath(path);
     }
 
+    if (depth) depth->Paint(gc,sz);
+
     // Top-left 3D badge & concise bottom status
-    wxFont badgeFont = GetFont();
-    badgeFont.SetPointSize(7);
-    badgeFont.SetWeight(wxFONTWEIGHT_SEMIBOLD);
-    const std::string codeStr = m_hasRec ? ("3D · " + m_rec.standard_code) : "3D";
-    DrawPillBadge(gc, badgeFont, wxString::FromUTF8(codeStr),
-                  FromDIP(7), FromDIP(6), FromDIP(17),
-                  wxColour(16, 185, 129, 200), wxColour(52, 211, 153, 140),
-                  wxColour(255, 255, 255), FromDIP(6));
+    if (sz.x >= FromDIP(360))
+    {
+        const wxFont badgeFont = LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::CAPTION);
+        DrawPillBadge(gc, badgeFont, wxString::FromUTF8(m_loadedFromStep ? "3D · STEP" : m_loadedMeshValid ? "3D · WRL 预览" : "3D · 示意"),
+                      FromDIP(7), FromDIP(6), FromDIP(17),
+                      wxColour(16, 185, 129, 200), wxColour(52, 211, 153, 140),
+                      wxColour(255, 255, 255), FromDIP(6));
+    }
 
     const wxFont hintF = LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::CAPTION);
     gc.SetFont(hintF, wxColour(158, 176, 202));
-    const std::string heightSource = m_loadedMeshValid ? "模型" : (usePartHeight ? "器件" : "估算");
-    const std::string zStr = heightSource + " H " + FormatMm(bz) + " mm · " +
-                             std::to_string(static_cast<int>(std::lround(m_zoom3D * 100.0))) + "%";
+    const std::string heightSource = m_loadedMeshValid ? "模型" : (usePartHeight ? "示意" : "估算");
+    // The raw STEP origin is not necessarily the PCB seating plane.
+    const std::string zStr = m_supplier && !m_supplier->status.empty()
+        ? (m_supplier->loaded && !m_loadedMeshValid ? (m_supplier->choice.active() ? "模型不可用 · 参考外形" : "原模预览失败 · 参考外形") :
+           m_supplier->status + (PreviewMountedHeightMm()>0
+                ? " · H " + FormatMm(PreviewMountedHeightMm()) + " mm"
+                : m_supplier->loaded ? "" : " · 参考外形"))
+        : m_loadedFromStep
+        ? "STEP · Z 跨度 " + FormatMm(m_loadedMeshMaxZ - m_loadedMeshMinZ) + " mm · 安装面待核"
+        : heightSource + " H " + FormatMm(bz) + " mm · " +
+          std::to_string(static_cast<int>(std::lround(m_zoom3D * 100.0))) + "%";
     gc.DrawText(wxString::FromUTF8(zStr), FromDIP(8), sz.y - FromDIP(18));
 }
 
 
 StructuredSpecPanel::StructuredSpecPanel(wxWindow* aParent, bool aDark, bool aCompact)
-    : wxPanel(aParent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxFULL_REPAINT_ON_RESIZE)
+    : wxScrolledWindow(aParent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                       wxNO_BORDER | wxVSCROLL | wxFULL_REPAINT_ON_RESIZE)
     , m_dark(aDark)
     , m_compact(aCompact)
-    , m_resizeSettleTimer(this)
 {
     SetBackgroundStyle(wxBG_STYLE_PAINT);
     SetMinSize(FromDIP(wxSize(aCompact ? 200 : 320, aCompact ? 115 : 220)));
+    SetScrollRate(0, FromDIP(8));
+    EnableScrolling(false, false);
     Bind(wxEVT_PAINT, &StructuredSpecPanel::onPaint, this);
     Bind(wxEVT_ERASE_BACKGROUND, [](wxEraseEvent&) {});
-    Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
-        m_frameCacheDirty = true;
-        Refresh(false);
-    }, m_resizeSettleTimer.GetId());
-}
-
-void StructuredSpecPanel::invalidateFrameCache()
-{
-    m_frameCacheDirty = true;
-    Refresh(false);
+    Bind(wxEVT_MOTION, [this](wxMouseEvent& e) {
+        wxString tip;
+        for (const auto& [rect, text] : m_tips)
+            if (rect.Contains(e.GetPosition())) { tip = text; break; }
+        if (tip != GetToolTipText()) SetToolTip(tip);
+        e.Skip();
+    });
 }
 
 void StructuredSpecPanel::SetPart(const library::PartRecord* aPart, const library::FootprintRecord* aFootprint)
 {
     m_sections.clear();
-    if (!aPart)
-    {
-        m_emptyText = "请从左侧列表选择元器件查看分类规格参数";
-    }
-    else
-    {
-        m_emptyText.clear();
-        m_sections = BuildPartStructuredSpecs(*aPart, aFootprint);
-    }
-    invalidateFrameCache();
+    if (aPart) m_sections = BuildPartStructuredSpecs(*aPart, aFootprint);
+    m_tips.clear();
+    UnsetToolTip();
+    Scroll(0, 0);
+    Refresh(false);
 }
 
 void StructuredSpecPanel::ApplyTheme(bool aDark)
 {
-    if (m_dark != aDark)
-    {
-        m_dark = aDark;
-        invalidateFrameCache();
-    }
-    else
-    {
-        Refresh(false);
-    }
+    m_dark = aDark;
+    Refresh(false);
 }
 
 void StructuredSpecPanel::onPaint(wxPaintEvent&)
 {
-    wxPaintDC             paintDc(this);
-    const MacThemePalette pal = GetMacPalette(m_dark);
-    const wxSize          sz  = GetClientSize();
-    if (sz.x <= 4 || sz.y <= 4) return;
-
-    if (!m_frameCacheDirty && m_frameCache.IsOk())
-    {
-        const wxSize cachedSz = m_frameCache.GetSize();
-        if (cachedSz == sz)
-        {
-            paintDc.DrawBitmap(m_frameCache, 0, 0, false);
-            return;
-        }
-        {
-            wxMemoryDC srcDc(m_frameCache);
-            paintDc.StretchBlit(0, 0, sz.x, sz.y, &srcDc, 0, 0, cachedSz.x, cachedSz.y);
-            srcDc.SelectObject(wxNullBitmap);
-            m_resizeSettleTimer.StartOnce(40);
-            return;
-        }
-    }
-
-    if (!m_frameCache.IsOk() || m_frameCache.GetSize() != sz)
-        m_frameCache.Create(sz.x, sz.y, 24);
-    if (!m_frameCache.IsOk()) return;
-
-    wxMemoryDC dc(m_frameCache);
-    struct CacheCommitGuard
-    {
-        wxMemoryDC& dc;
-        wxPaintDC&  paintDc;
-        wxBitmap&   bmp;
-        bool&       dirty;
-        long long&  stampMs;
-        ~CacheCommitGuard()
-        {
-            dc.SelectObject(wxNullBitmap);
-            dirty   = false;
-            stampMs = wxGetLocalTimeMillis().GetValue();
-            paintDc.DrawBitmap(bmp, 0, 0, false);
-        }
-    } commitGuard{dc, paintDc, m_frameCache, m_frameCacheDirty, m_lastVectorPaintMs};
-
+    wxBufferedPaintDC dc(this);
+    const auto pal = GetMacPalette(m_dark);
     dc.SetBackground(wxBrush(pal.surfaceBg));
     dc.Clear();
+    dc.SetBackgroundMode(wxTRANSPARENT);
+    const wxSize sz = GetClientSize();
+    m_tips.clear();
+    if (sz.x < FromDIP(36) || sz.y <= 0) return;
 
-    std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
-    if (!gc) return;
-    gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
-
+    // Measure and draw with the same DPI-adjusted fonts. Reflow after font or monitor changes.
+    const auto font = [&](LIXTEEN_FONT_ROLE role, wxFontWeight weight) {
+        return LixteenScaleFontForMemoryDC(this, dc, LixteenMakeRoleFont(role, weight));
+    };
+    const auto heading = font(LIXTEEN_FONT_ROLE::SECTION_TITLE, wxFONTWEIGHT_BOLD);
+    const auto label = font(LIXTEEN_FONT_ROLE::BODY_SECONDARY, wxFONTWEIGHT_MEDIUM);
+    const auto value = font(LIXTEEN_FONT_ROLE::BODY_PRIMARY, wxFONTWEIGHT_SEMIBOLD);
+    const int edge = FromDIP(2), gap = FromDIP(5), inset = FromDIP(8), py = FromDIP(4);
+    const int width = sz.x - edge * 2;
+    const int cols = width >= FromDIP(308) ? 2 : 1;
+    const int colWidth = (width - gap * (cols - 1)) / cols;
+    const int offset = GetViewStart().y * FromDIP(8);
+    int y = edge - offset;
+    auto draw = [&](const wxString& text, const wxFont& f, wxColour colour,
+                    int x, int top, int available, bool alignRight = false) {
+        dc.SetFont(f);
+        dc.SetTextForeground(colour);
+        const auto visible = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, std::max(1, available));
+        if (alignRight) x += std::max(0, available - dc.GetTextExtent(visible).x);
+        dc.DrawText(visible, x, top);
+    };
     if (m_sections.empty())
     {
-        const wxFont f = LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::CAPTION);
-        gc->SetFont(f, pal.textSecondary);
-        gc->DrawText(wxString::FromUTF8(m_emptyText), FromDIP(8), FromDIP(12));
+        draw(wxString::FromUTF8("选择器件后查看规格参数"), label, pal.textSecondary, inset, inset, width-inset);
+        if (GetVirtualSize() != sz) SetVirtualSize(sz.x, sz.y);
         return;
     }
 
-    wxFont secF = GetFont();
-    secF.SetPointSize(8);
-    secF.SetWeight(wxFONTWEIGHT_BOLD);
-
-    wxFont lblF = GetFont();
-    lblF.SetPointSize(7);
-
-    wxFont valF = GetFont();
-    valF.SetPointSize(m_compact ? 8 : 9);
-    valF.SetWeight(wxFONTWEIGHT_SEMIBOLD);
-
-    const double padX     = FromDIP(2);
-    const double cellGap  = FromDIP(5);
-    const double cellW    = (std::max)(60.0, (static_cast<double>(sz.x) - padX * 2.0 - cellGap) * 0.5);
-    const double cellH    = FromDIP(m_compact ? 32 : 38);
-    const double secGap   = FromDIP(m_compact ? 6 : 10);
-    double       curY     = FromDIP(2);
-
-    const wxColour cellBg     = m_dark ? wxColour(26, 32, 44) : wxColour(246, 248, 252);
-    const wxColour cellBd     = m_dark ? wxColour(44, 52, 68) : wxColour(224, 230, 240);
-    const wxColour hiCellBg   = m_dark ? wxColour(24, 38, 62) : wxColour(238, 245, 255);
-    const wxColour hiCellBd   = m_dark ? wxColour(52, 92, 152) : wxColour(191, 219, 254);
-
-    const size_t maxSecs = m_compact ? 1 : m_sections.size();
-    for (size_t sIdx = 0; sIdx < maxSecs; ++sIdx)
+    dc.SetFont(heading);
+    const int headingHeight = dc.GetTextExtent(wxString::FromUTF8("电气规格")).y;
+    dc.SetFont(label);
+    const int labelHeight = dc.GetTextExtent(wxString::FromUTF8("型号 MPN")).y;
+    dc.SetFont(value);
+    const int valueHeight = dc.GetTextExtent(wxString::FromUTF8("容值 1pF")).y;
+    const int rowHeight = std::max(labelHeight, valueHeight);
+    const size_t sections = m_compact ? 1 : m_sections.size();
+    for (size_t s = 0; s < sections; ++s)
     {
-        const auto& sec = m_sections[sIdx];
-        if (curY + FromDIP(18) > sz.y) break;
-
-        // Section header bar with subtle accent dot
-        gc->SetBrush(wxBrush(sIdx == 0 ? pal.accent : pal.textSecondary));
-        gc->SetPen(*wxTRANSPARENT_PEN);
-        gc->DrawEllipse(padX + FromDIP(1), curY + FromDIP(4), FromDIP(5), FromDIP(5));
-
-        gc->SetFont(secF, sIdx == 0 ? pal.accentSoftFg : pal.textSecondary);
-        gc->DrawText(wxString::FromUTF8(sec.title), padX + FromDIP(10), curY);
-        curY += FromDIP(18);
-
-        for (size_t i = 0; i < sec.items.size(); i += 2)
+        const auto& sec = m_sections[s];
+        if (s) y += py;
+        draw(wxString::FromUTF8(sec.title), heading, pal.textPrimary, edge + FromDIP(2), y, width-FromDIP(2));
+        y += headingHeight + py;
+        for (size_t i = 0; i < sec.items.size(); i += cols)
         {
-            if (curY + cellH > sz.y + 2) break;
-            const bool isSpanFull = (i + 1 >= sec.items.size());
-
-            for (size_t col = 0; col < (isSpanFull ? 1 : 2); ++col)
+            const int count = std::min(cols, static_cast<int>(sec.items.size() - i));
+            const int cellWidth = count == 1 ? width : colWidth;
+            const int inner = cellWidth - 2 * inset;
+            bool stack = false;
+            for (int c = 0; c < count; ++c)
             {
-                const auto& kv = sec.items[i + col];
-                const double x = padX + col * (cellW + cellGap);
-                const double w = isSpanFull ? (cellW * 2.0 + cellGap) : cellW;
-
-                gc->SetBrush(wxBrush(kv.highlight ? hiCellBg : cellBg));
-                gc->SetPen(wxPen(kv.highlight ? hiCellBd : cellBd, 1.0));
-                gc->DrawRoundedRectangle(x, curY, w, cellH, FromDIP(6));
-
-                gc->Clip(x + FromDIP(7), curY + FromDIP(2), (std::max)(10.0, w - FromDIP(14)), cellH - FromDIP(4));
-                gc->SetFont(lblF, pal.textSecondary);
-                gc->DrawText(wxString::FromUTF8(kv.label), x + FromDIP(8), curY + FromDIP(4));
-
-                gc->SetFont(valF, kv.highlight ? (m_dark ? wxColour(147, 197, 253) : wxColour(29, 78, 216)) : pal.textPrimary);
-                gc->DrawText(wxString::FromUTF8(kv.value), x + FromDIP(8), curY + FromDIP(m_compact ? 16 : 19));
-                gc->ResetClip();
+                const auto& item = sec.items[i+c];
+                dc.SetFont(label);
+                const int lw = dc.GetTextExtent(wxString::FromUTF8(item.label)).x;
+                dc.SetFont(value);
+                if (lw + inset + dc.GetTextExtent(wxString::FromUTF8(item.value)).x > inner)
+                    stack = true;
             }
-            curY += cellH + FromDIP(5);
+            const int height = stack ? labelHeight + valueHeight + 2*py + FromDIP(1)
+                                     : rowHeight + 2*py + FromDIP(3);
+            for (int c = 0; c < count; ++c)
+            {
+                const auto& item = sec.items[i+c];
+                const int x = edge + c*(colWidth+gap);
+                const wxRect cell(x, y, cellWidth, height);
+                const auto name = wxString::FromUTF8(item.label);
+                const auto text = wxString::FromUTF8(item.value);
+                m_tips.emplace_back(cell, name + wxString::FromUTF8("　") + text);
+                if (y >= sz.y || y+height <= 0) continue;
+                dc.SetBrush(wxBrush(item.highlight ? (m_dark ? wxColour(27,44,66) : wxColour(237,245,255))
+                                                  : pal.btnCapsuleBg));
+                dc.SetPen(wxPen(item.highlight ? (m_dark ? wxColour(53,89,139) : wxColour(189,215,250))
+                                              : pal.hairline));
+                dc.DrawRoundedRectangle(cell, FromDIP(7));
+                dc.SetFont(label);
+                const int used = stack ? 0 : dc.GetTextExtent(name).x + inset;
+                draw(name, label, pal.textSecondary, x+inset, y+(stack ? py : (height-labelHeight)/2), inner);
+                draw(text, value, item.highlight ? (m_dark ? wxColour(161,205,255) : wxColour(19,65,156))
+                                                  : pal.textPrimary,
+                     x+inset+used, y+(stack ? height-valueHeight-py : (height-valueHeight)/2),
+                     inner-used, !stack);
+            }
+            y += height + gap;
         }
-        curY += secGap - FromDIP(5);
     }
+    const int contentHeight = std::max(sz.y, y + offset - gap + edge);
+    if (GetVirtualSize() != wxSize(sz.x, contentHeight))
+        SetVirtualSize(sz.x, contentHeight);
 }
+
 
 }  // namespace lixteen::wb

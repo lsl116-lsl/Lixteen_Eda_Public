@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lixteen/library/symbol_defaults.h"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -303,7 +304,7 @@ struct SymbolPinRecord
     int         unit            = 1;           ///< 1-based Unit index
     double      x_mm            = 0.0;
     double      y_mm            = 0.0;
-    double      length_mm       = 2.54;        ///< 100 mil standard
+    double      length_mm       = kDefaultPinLengthMm;
     bool        active_low      = false;
     double      die_length_mm   = 0.0;         ///< Internal chip package bond-wire/substrate length (mm)
     double      die_delay_ps    = 0.0;         ///< Internal chip package flight delay (ps)
@@ -322,7 +323,7 @@ struct BatchPinPlaceSpec
     int                      unit             = 1;
     bool                     diff_pair_mode   = false;        ///< Generates _P and _N pairs per index
     double                   grid_step_mm     = 2.54;         ///< 100 mil standard
-    double                   pin_length_mm    = 2.54;         ///< 100 mil standard
+    double                   pin_length_mm    = kDefaultPinLengthMm;
 };
 
 /// Generates a batch of 100mil-aligned symbol pins from template spec (with optional BGA balls & diff pairs).

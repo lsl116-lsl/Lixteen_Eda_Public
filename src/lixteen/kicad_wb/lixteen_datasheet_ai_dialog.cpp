@@ -380,7 +380,7 @@ LIXTEEN_DATASHEET_AI_DIALOG::LIXTEEN_DATASHEET_AI_DIALOG(wxWindow*              
 
         m_subtitleLbl = new wxStaticText(
             this, wxID_ANY,
-            Wx("导入本地 PDF / 在线规格书链接，AI 识别分类参数、按电路拓扑排布引脚与大芯片分区；IPC-7351 数学引擎精准生成标准/高密封装与 STEP/VRML 3D 模型"));
+            Wx("导入本地 PDF / 在线规格书链接，AI 识别分类参数、按电路拓扑排布引脚与大芯片分区；IPC-7351 数学引擎生成标准封装与 STEP/VRML 3D 模型"));
         LixteenSetWindowFontRole(m_subtitleLbl, LIXTEEN_FONT_ROLE::BODY_SECONDARY);
         root->Add(m_subtitleLbl, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, FromDIP(10));
     }
@@ -484,17 +484,6 @@ LIXTEEN_DATASHEET_AI_DIALOG::LIXTEEN_DATASHEET_AI_DIALOG(wxWindow*              
         fmSz->Add(m_recalcBtn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(10));
 
         auto* optRow = new wxBoxSizer(wxHORIZONTAL);
-        m_hdToggleBtn = new MacToolbarButton(m_formCard, wxID_ANY, Wx("☑ 同步生成 _HD 高密"),
-                                             MacIconId::None, MacButtonVariant::Capsule);
-        m_hdToggleBtn->SetMinHeightDip(26);
-        m_hdToggleBtn->SetActive(m_genHdCompanion);
-        m_hdToggleBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-            m_genHdCompanion = !m_genHdCompanion;
-            m_hdToggleBtn->SetActive(m_genHdCompanion);
-            m_hdToggleBtn->SetLabel(Wx(m_genHdCompanion ? "☑ 同步生成 _HD 高密" : "☐ 不生成 _HD 高密"));
-        });
-        optRow->Add(m_hdToggleBtn, 1, wxRIGHT, FromDIP(4));
-
         m_3dToggleBtn = new MacToolbarButton(m_formCard, wxID_ANY, Wx("☑ 生成 3D STEP"),
                                              MacIconId::View3D, MacButtonVariant::Capsule);
         m_3dToggleBtn->SetMinHeightDip(26);
@@ -544,17 +533,6 @@ LIXTEEN_DATASHEET_AI_DIALOG::LIXTEEN_DATASHEET_AI_DIALOG(wxWindow*              
         pvHead->Add(m_checkBadge, 0, wxALIGN_CENTER_VERTICAL);
         pvHead->AddStretchSpacer(1);
 
-        m_fpDensityPreviewBtn = new MacToolbarButton(m_previewCard, wxID_ANY, Wx("预览: 标准 N"),
-                                                     MacIconId::None, MacButtonVariant::Capsule);
-        m_fpDensityPreviewBtn->SetMinHeightDip(24);
-        m_fpDensityPreviewBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-            m_previewHdMode = !m_previewHdMode;
-            m_fpDensityPreviewBtn->SetLabel(Wx(m_previewHdMode ? "预览: 高密 _HD" : "预览: 标准 N"));
-            m_fpDensityPreviewBtn->SetActive(m_previewHdMode);
-            updatePreviewPanels();
-        });
-        m_fpDensityPreviewBtn->Hide();
-        pvHead->Add(m_fpDensityPreviewBtn, 0, wxALIGN_CENTER_VERTICAL);
         pvSz->Add(pvHead, 0, wxEXPAND | wxALL, FromDIP(10));
 
         // Dynamic multi-unit switcher bar (Unit A / B / C / D)
@@ -923,7 +901,7 @@ void LIXTEEN_DATASHEET_AI_DIALOG::rebuildDeterministicPreviewFromForm()
         return;
     }
     updatePreviewPanels();
-    setStatus(Wx("✓ 已按修改后的机械尺寸重算 IPC-7351 焊盘（N & _HD）与 3D STEP 模型"));
+    setStatus(Wx("✓ 已按修改后的机械尺寸重算 IPC-7351 焊盘（标准版）与 3D STEP 模型"));
 }
 
 void LIXTEEN_DATASHEET_AI_DIALOG::updatePreviewPanels()

@@ -1,4 +1,6 @@
 #include "library/parts_database_internal.h"
+#include "library/stock_part_binding.h"
+#include "lixteen/library/stock_single_header.h"
 #include "lixteen/library/stock_envelopes.h"
 #include "lixteen/agent/sch_synthesis.h"
 #include "lixteen/fab/fab_exporter.h"
@@ -6,6 +8,7 @@
 #include "lixteen/library/library_quality_auditor.h"
 #include "lixteen/library/naming_standard.h"
 #include "lixteen/util/csv.h"
+#include "lixteen/update/auto_updater.h"
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -28,6 +31,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <numbers>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -493,6 +497,84 @@ bool ParseKicadModFilePreview(const std::filesystem::path& modPath,
             }
         }
     }
+    // Retain circular pin-1 markers (including solid discs) in the segment preview.
+    pos = 0;
+    while (outGeom.silk_lines.size() < 1024 && (pos = content.find("(fp_circle", pos)) != std::string::npos)
+    {
+        std::string_view circle;
+        std::size_t endPos = 0;
+        if (!TryExtractSubExpr(content, pos, circle, endPos)) { pos += 10; continue; }
+        pos = endPos;
+        std::vector<double> center, edge;
+        if (circle.find("F.SilkS") == std::string_view::npos ||
+            !TryFindSubClauseNums(circle, "center", center) || center.size() < 2 ||
+            !TryFindSubClauseNums(circle, "end", edge) || edge.size() < 2) continue;
+        const double x = center[0], y = center[1], r = std::hypot(edge[0]-x, edge[1]-y);
+        if (!std::isfinite(r) || !(r > 0)) continue;
+        double px = x+r, py = y;
+        for (int i=1; i<=32 && outGeom.silk_lines.size()<1024; ++i)
+        {
+            const double theta = i * std::numbers::pi / 16;
+            const double nx = x+r*std::cos(theta), ny = y+r*std::sin(theta);
+            outGeom.silk_lines.push_back({px, py, nx, ny});
+            px = nx;
+            py = ny;
+        }
+        if (circle.find("(fill yes)") != std::string_view::npos ||
+            circle.find("(fill solid)") != std::string_view::npos)
+        {
+            for (int i=-16; i<=16 && outGeom.silk_lines.size()<1024; ++i)
+            {
+                const double dy = i * r / 16;
+                const double dx = std::sqrt(std::max(0.0, r*r - dy*dy));
+                outGeom.silk_lines.push_back({x-dx, y+dy, x+dx, y+dy});
+            }
+        }
+    }
+    // Preserve actual three-point arcs in the preview without changing the native footprint.
+    pos = 0;
+    while (outGeom.silk_lines.size() < 1024 && (pos = content.find("(fp_arc", pos)) != std::string::npos)
+    {
+        std::string_view arc;
+        std::size_t endPos = 0;
+        if (!TryExtractSubExpr(content, pos, arc, endPos))
+        {
+            pos += 7;
+            continue;
+        }
+        pos = endPos;
+        std::vector<double> a, b, c;
+        if (arc.find("F.SilkS") == std::string_view::npos ||
+            !TryFindSubClauseNums(arc, "start", a) || a.size() < 2 ||
+            !TryFindSubClauseNums(arc, "mid", b) || b.size() < 2 ||
+            !TryFindSubClauseNums(arc, "end", c) || c.size() < 2)
+            continue;
+        const double ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - a[0], vy = c[1] - a[1];
+        const double det = 2 * (ux * vy - uy * vx);
+        if (std::abs(det) < 1e-12)
+            continue;
+        const double u2 = ux * ux + uy * uy, v2 = vx * vx + vy * vy;
+        const double x = a[0] + (u2 * vy - v2 * uy) / det;
+        const double y = a[1] + (v2 * ux - u2 * vx) / det;
+        const double radius = std::hypot(a[0] - x, a[1] - y);
+        const double start = std::atan2(a[1] - y, a[0] - x);
+        double sweep = std::atan2(c[1] - y, c[0] - x) - start;
+        if (!std::isfinite(radius) || !std::isfinite(sweep))
+            continue;
+        if (sweep * det < 0)
+            sweep += std::copysign(2 * std::numbers::pi, det);
+        const int steps = std::max(1, int(std::ceil(std::abs(sweep) * 24 / std::numbers::pi)));
+        double px = a[0], py = a[1];
+        for (int i = 1; i <= steps && outGeom.silk_lines.size() < 1024; ++i)
+        {
+            const double angle = start + sweep * i / steps;
+            const double nx = i == steps ? c[0] : x + radius * std::cos(angle);
+            const double ny = i == steps ? c[1] : y + radius * std::sin(angle);
+            outGeom.silk_lines.push_back({px, py, nx, ny});
+            px = nx;
+            py = ny;
+        }
+    }
     if (fabMaxX > fabMinX && fabMaxY > fabMinY)
     {
         fabW = (std::max)(fabW, fabMaxX - fabMinX);
@@ -649,6 +731,13 @@ bool PartsDatabase::BindLocal3dModelToFootprint(std::string_view             foo
         return false;
     }
     FootprintRecord fpCopy = *found;
+    if (!revokeReviewLocked('f',fpCopy.footprint_id,"变更 3D 绑定"))
+    {
+        if (out_err) *out_err = "无法撤销旧认证";
+        return false;
+    }
+    fpCopy.verify_status = "unverified";
+    ++fpCopy.revision;
 
     std::string libNick = kLxFpUser;
     std::string fpStem  = StripLibPrefix(fpCopy.kicad_fpid.empty() ? fpCopy.footprint_id : fpCopy.kicad_fpid);
@@ -705,6 +794,8 @@ bool PartsDatabase::BindLocal3dModelToFootprint(std::string_view             foo
         }
     }
     if (!persistFootprintRow(fpCopy, out_err)) return false;
+    reviewBindingsLocked('f',fpCopy.footprint_id);
+    if (fpCopy.kicad_fpid!=fpCopy.footprint_id) reviewBindingsLocked('f',fpCopy.kicad_fpid);
 
     // Sync extracted height_mm onto all parts referencing this footprint
     if (fpCopy.body_z_mm > 0.05)
@@ -817,6 +908,13 @@ bool PartsDatabase::Unbind3dModelFromFootprint(std::string_view footprint_id_or_
         return false;
     }
     FootprintRecord fpCopy = *found;
+    if (!revokeReviewLocked('f',fpCopy.footprint_id,"变更 3D 绑定"))
+    {
+        if (out_err) *out_err = "无法撤销旧认证";
+        return false;
+    }
+    fpCopy.verify_status = "unverified";
+    ++fpCopy.revision;
     std::error_code ec;
     if (!fpCopy.disk_mod_path.empty() && std::filesystem::is_regular_file(fpCopy.disk_mod_path, ec))
     {
@@ -835,7 +933,10 @@ bool PartsDatabase::Unbind3dModelFromFootprint(std::string_view footprint_id_or_
             break;
         }
     }
-    return persistFootprintRow(fpCopy, out_err);
+    if (!persistFootprintRow(fpCopy, out_err)) return false;
+    reviewBindingsLocked('f',fpCopy.footprint_id);
+    if (fpCopy.kicad_fpid!=fpCopy.footprint_id) reviewBindingsLocked('f',fpCopy.kicad_fpid);
+    return true;
 }
 
 bool PartsDatabase::ExportCatalogJson(const std::filesystem::path& path, bool custom_only) const
@@ -1034,7 +1135,7 @@ bool PartsDatabase::importCatalogJsonLocked(const std::filesystem::path& path,
             rec.silk_width_mm     = SafeJsonDouble(jf, "silk_width_mm", 0.10);
             rec.geom_fingerprint  = SafeJsonStr(jf, "geom_fingerprint");
             rec.aliases_json      = SafeJsonStr(jf, "aliases_json");
-            rec.verify_status     = SafeJsonStr(jf, "verify_status", "verified");
+            rec.verify_status     = SafeJsonStr(jf, "verify_status", "")=="error" ? "error" : "unverified";
             rec.verified_note     = SafeJsonStr(jf, "verified_note");
             const std::string sk  = SafeJsonStr(jf, "source_kind", "user");
             if (!rec.footprint_id.empty() && (sk == "user" || sk == "lcsc" || sk == "ai"))
@@ -1118,7 +1219,7 @@ bool PartsDatabase::importCatalogJsonLocked(const std::filesystem::path& path,
             rec.temp_max_c           = SafeJsonInt(jp, "temp_max_c", 0);
             rec.spec_tag             = SafeJsonStr(jp, "spec_tag");
             rec.height_mm            = SafeJsonDouble(jp, "height_mm", 0.0);
-            rec.verify_status        = SafeJsonStr(jp, "verify_status", "verified");
+            rec.verify_status        = SafeJsonStr(jp, "verify_status", "")=="error" ? "error" : "unverified";
             rec.verified_note        = SafeJsonStr(jp, "verified_note");
             rec.vin_range            = SafeJsonStr(jp, "vin_range");
             rec.vout_range           = SafeJsonStr(jp, "vout_range");
@@ -1439,6 +1540,70 @@ bool SaveActiveLibraryRootConfig(const std::filesystem::path& user_settings_dir,
     return WriteTextFileBinary(user_settings_dir / "lixteen_library_config.json", cfg.dump(2) + "\n", out_err);
 }
 
+namespace
+{
+// Compare shipped bytes, not regenerated decimal coordinates near rounding boundaries.
+bool IsSignedDiscreteV17(const std::filesystem::path& file, const std::string& name)
+{
+    static const std::map<std::string, std::string> signatures = {
+        {"SOD-123", "7d90de7233db620006753553a9758229aef073120a757071fe3905dce1717da1"},
+        {"SMA", "c82df93a6ac38eef6309b797847b77264226da35f21b195b37c08fd00bfebd76"},
+        {"LED_0402", "a8f1f946c438ab1cfeeb0e47c1d68c51a206cfc87d49922239cf96d679c4cd23"},
+        {"LED_0603", "aa344c0cd4fb7dcf48a4a42d556d904c97654959c718a4b8e15aa767f6cde172"},
+        {"LED_0805", "d107f10c475d0386e186ab3631ff40b0857030c67fdc3ca065bf1cf11322291f"},
+        {"LED_1206", "48b5a6db89d619b9cbc6ca893a38e496d3defd7a81656aa29ba8fa9216fa41de"},
+    };
+    const auto it = signatures.find(name);
+    return it != signatures.end() &&
+           ToLowerAscii(lixteen::update::ComputeFileSha256Hex(file)) == it->second;
+}
+
+// Only replace byte-identical 1.1.2 stock files. No pattern match on names or geometry
+// constitutes permission to replace hand-edited lands, model references or silkscreen.
+bool IsLegacyHdLandPattern(const std::filesystem::path& file, const std::string& name)
+{
+    static const std::map<std::string, std::string> fingerprints = {
+        {"SOT-23-3_HD", "e9ba72e262a9d2b17ab36c1b9c2f34ca52fecd31b50bd60cd3eadb30eba1594d"},
+        {"SOT-23-5_HD", "8640bb0a4b91ccc6da12083bc6aed8ec92892b63c784b87b6f51bb6eb00f9c7e"},
+        {"SOT-23-6_HD", "338997e36a31d8230ccb0a143719657202c41074a7075aabf8f02970e7d8247f"},
+        {"LQFP-100_14x14_P0.5_HD", "2aed566dadb64db44cac6318db5b08e85ee7bb7e67c45b3d437288e299c6e271"},
+        {"LQFP-48_7x7_P0.5_HD", "05ddaaebad6c1bc3955e62f4db66c2bc0619de5f01b12d3e2d2fb2b5844cdefd"},
+        {"LQFP-64_10x10_P0.5_HD", "a05fda762ae66c23c60b1d1350034b4ef7dab7d8a7539be2b80d2a13044959ae"},
+        {"QFN-16_3x3_P0.5_EP1.7x1.7_HD", "17f4dabb519994c86d0ef3bacb4ba13e022d08630ff6b612b7d51112f8137e92"},
+        {"QFN-24_4x4_P0.5_EP2.7x2.7_HD", "fd09b57e8cf8340bd5f70aff452a8e5d1e4a0a7329417043313296d547567d50"},
+        {"QFN-32_5x5_P0.5_EP3.6x3.6_HD", "981673907935c03bf657e875b64811c0c2e8abd0dd105ea7db9a9bb840c471a3"},
+        {"QFN-56_7x7_P0.4_EP3.2x3.2_HD", "fb881ee3ae893d2043232f82f607c6296c9dc63e766b6b3832a6ff2f446d6740"},
+    };
+    const auto it = fingerprints.find(name);
+    return it != fingerprints.end() &&
+           ToLowerAscii(lixteen::update::ComputeFileSha256Hex(file)) == it->second;
+}
+
+bool ReplaceStockText(const std::filesystem::path& file, const std::string& text,
+                      std::string* error)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto stage = file.parent_path() / (file.filename().wstring() + L".upgrade");
+    if (!fs::create_directory(stage, ec))
+    {
+        if (error) *error = "无法创建库升级临时目录 " + PathToUtf8String(stage);
+        return false;
+    }
+    const auto temp = stage / "new";
+    bool ok = WriteTextFileBinary(temp, text, error);
+    if (ok)
+    {
+        fs::rename(temp, file, ec);
+        ok = !ec;
+        if (ec && error) *error = "无法更新标准库文件 " + PathToUtf8String(file) + " " + ec.message();
+    }
+    if (!ok) fs::remove(temp, ec);
+    fs::remove(stage, ec);
+    return ok;
+}
+} // namespace
+
 bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
                                  std::string*                 out_err,
                                  bool                         overwrite_existing)
@@ -1463,7 +1628,7 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
     const auto computeStockStamp = [&]() -> std::string
     {
         std::ostringstream ss;
-        ss << "lixteen_stock_v1"
+        ss << "lixteen_stock_v20"
            << "|fp=" << BuiltinFootprintCatalog().size()
            << "|parts=" << BuiltinPartsCatalog().size()
            << "|sym_libs=" << AllStandardSymbolLibNicks().size()
@@ -1490,6 +1655,152 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
         return ss.str();
     };
 
+    // When non-destructively seeding an existing <LibRoot>, respect any user-deleted builtin tombstones
+    // recorded in `<LibRoot>/lixteen_parts_db.sqlite` so deleted builtin footprints/symbols NEVER resurrect on restart!
+    std::set<std::pair<std::string, std::string>> tombstones;
+#if defined(LIXTEEN_HAS_SQLITE3)
+    if (!overwrite_existing)
+    {
+        const std::filesystem::path dbFile = share_kicad_root / "lixteen_parts_db.sqlite";
+        if (std::filesystem::is_regular_file(dbFile, ec))
+        {
+            sqlite3* roDb = nullptr;
+            const std::string u8 = PathToUtf8String(dbFile);
+            if (sqlite3_open_v2(u8.c_str(), &roDb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && roDb)
+            {
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(roDb, "SELECT kind, item_id FROM deleted_builtins;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    while (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        const unsigned char* k = sqlite3_column_text(st, 0);
+                        const unsigned char* v = sqlite3_column_text(st, 1);
+                        if (k && v)
+                        {
+                            tombstones.emplace(ToLowerAscii(reinterpret_cast<const char*>(k)),
+                                               ToLowerAscii(reinterpret_cast<const char*>(v)));
+                        }
+                    }
+                    sqlite3_finalize(st);
+                }
+                sqlite3_close_v2(roDb);
+            }
+        }
+    }
+#endif
+    auto isTombstoned = [&](const char* kind, std::string_view id) -> bool {
+        return !tombstones.empty() && tombstones.count({kind, ToLowerAscii(TrimAscii(id))}) != 0;
+    };
+
+    // Validate real resources, not just the parent directories. A manually
+    // removed resource must not be resurrected when a tombstone exists.
+    auto checkSingleHeaders = [&](std::string* message) {
+        const auto symPath = symbolsDir / (std::string(kLxSymConnMech) + ".kicad_sym");
+        const auto pretty = footprintsDir / (std::string(kLxFpConn) + ".pretty");
+        for (const auto& row : stock::SingleHeaders())
+        {
+            if (isTombstoned("footprint", row.templateId) || isTombstoned("footprint", row.stem) ||
+                isTombstoned("footprint", row.fpid)) continue;
+            const bool skipSym = isTombstoned("symbol", row.symbol) ||
+                                 isTombstoned("symbol", std::string(kLxSymConnMech) + ":" + row.symbol);
+            const auto report = AuditLibraryFilesLrc(skipSym ? std::filesystem::path{} : symPath,
+                    skipSym ? "" : row.symbol, pretty / (row.stem + ".kicad_mod"), "connector", {}, "builtin");
+            if (report.passed) continue;
+            if (message)
+            {
+                *message = row.symbol + " / " + row.fpid;
+                for (const auto& issue : report.issues)
+                    if (issue.severity == LrcSeverity::Error)
+                        *message += " [" + issue.code + "] " + issue.message + " " + issue.detail;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    const auto& stockCatalog = BuiltinFootprintCatalog();
+    std::map<std::string, const FootprintRecord*> byId;
+    for (const auto& fp : stockCatalog)
+    {
+        byId.emplace(fp.footprint_id, &fp);
+        byId.emplace(fp.kicad_fpid, &fp);
+    }
+    std::set<std::string> defaultFps;
+    for (const auto& sym : BuiltinSymbolCatalog())
+    {
+        const auto it = byId.find(sym.default_footprint_id);
+        if (it != byId.end()) defaultFps.insert(it->second->kicad_fpid);
+    }
+    // Index once before starting parallel writers. One land pattern can
+    // carry multiple orderable heights without duplicating its .kicad_mod.
+    const auto variants = [&] {
+        std::map<std::string, std::map<std::string, double>> all;
+        for (const auto& p : BuiltinPartsCatalog())
+        {
+            if (!stock::PlainPassive(p.symbol_lib_id) && p.symbol_lib_id != "LX_SYM_Passive:FB") continue;
+            const auto it = byId.find(p.footprint_id);
+            if (it == byId.end()) continue;
+            const auto stem = stock::HeightVariant(*it->second, p.height_mm);
+            if (!stem.empty()) all[it->second->footprint_id][stem] = p.height_mm;
+        }
+        return all;
+    }();
+    auto checkStockLinks = [&](std::string* message) {
+        if (!checkSingleHeaders(message)) return false;
+        for (const auto& [id, variantsForFp] : variants)
+        {
+            const auto& fp = *byId.at(id);
+            if (isTombstoned("footprint", id) || isTombstoned("footprint", fp.kicad_fpid)) continue;
+            const auto lib = fp.kicad_fpid.substr(0, fp.kicad_fpid.find(':'));
+            const auto dir = modelsDir / Model3dShapesDirForFpLib(lib);
+            for (const auto& [stem, height] : variantsForFp)
+            {
+                for (const char* ext : {".step", ".wrl"})
+                {
+                    const auto path = dir / (stem + ext);
+                    std::error_code err;
+                    if (std::filesystem::is_regular_file(path, err) && !std::filesystem::is_symlink(path, err) &&
+                        std::filesystem::file_size(path, err) > 0 && !err) continue;
+                    if (message) *message = "缺少配套型号模型 " + PathToUtf8String(path);
+                    return false;
+                }
+            }
+        }
+        for (const auto& sym : BuiltinSymbolCatalog())
+        {
+            if (isTombstoned("symbol", sym.symbol_id) || isTombstoned("symbol", sym.symbol_name)) continue;
+            std::filesystem::path mod;
+            if (const auto it = byId.find(sym.default_footprint_id); it != byId.end())
+            {
+                const auto& fp = *it->second;
+                const auto pos = fp.kicad_fpid.find(':');
+                const auto stem = fp.kicad_fpid.substr(pos + 1);
+                if (isTombstoned("footprint", fp.footprint_id) || isTombstoned("footprint", fp.kicad_fpid) ||
+                    isTombstoned("footprint", stem) || (stem.starts_with("HDR_1x") && stem.ends_with("_P2.54_V")))
+                    continue;
+                mod = footprintsDir / (fp.kicad_fpid.substr(0, pos) + ".pretty") / (stem + ".kicad_mod");
+            }
+            else if (!sym.default_footprint_id.empty() ||
+                     (sym.lib_nick != "LX_SYM_PowerNet" && sym.symbol_name != "MCU_Generic_16" &&
+                      !stock::PlainPassive(sym.symbol_id)))
+            {
+                if (message) *message = "无法解析默认封装 " + sym.symbol_id + " " + sym.default_footprint_id;
+                return false;
+            }
+            const auto r = AuditLibraryFilesLrc(symbolsDir / (sym.lib_nick + ".kicad_sym"),
+                                                 sym.symbol_name, mod, {}, {}, "builtin_default");
+            if (r.passed) continue;
+            if (message)
+            {
+                *message = sym.symbol_id;
+                for (const auto& issue : r.issues)
+                    if (issue.severity == LrcSeverity::Error)
+                        *message += " [" + issue.code + "] " + issue.message + " " + issue.detail;
+            }
+            return false;
+        }
+        return true;
+    };
     const std::string expectedStamp = computeStockStamp();
 
     if (!overwrite_existing && std::filesystem::is_regular_file(stampPath, ec))
@@ -1528,7 +1839,7 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
                     }
                 }
             }
-            if (intact)
+            if (intact && checkStockLinks(nullptr))
             {
                 return true;
             }
@@ -1544,49 +1855,12 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
     std::filesystem::create_directories(templateDir, ec);
 
     // 1. Unified Lixteen Standard Footprints & 1:1 Matched 3D Models across 8 LX_FP_* libraries
-    //    Includes BOTH Standard (N) and High-Density (_HD) compact variants with 0.10mm fine silkscreen!
+    //    One nominal land pattern, with 0.10 mm fine silkscreen.
     for (const auto& libNick : AllStandardFootprintLibNicks())
     {
         std::filesystem::create_directories(footprintsDir / (libNick + ".pretty"), ec);
         std::filesystem::create_directories(modelsDir / Model3dShapesDirForFpLib(libNick), ec);
     }
-
-    // When non-destructively seeding an existing <LibRoot>, respect any user-deleted builtin tombstones
-    // recorded in `<LibRoot>/lixteen_parts_db.sqlite` so deleted builtin footprints/symbols NEVER resurrect on restart!
-    std::set<std::pair<std::string, std::string>> tombstones;
-#if defined(LIXTEEN_HAS_SQLITE3)
-    if (!overwrite_existing)
-    {
-        const std::filesystem::path dbFile = share_kicad_root / "lixteen_parts_db.sqlite";
-        if (std::filesystem::is_regular_file(dbFile, ec))
-        {
-            sqlite3* roDb = nullptr;
-            const std::string u8 = PathToUtf8String(dbFile);
-            if (sqlite3_open_v2(u8.c_str(), &roDb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && roDb)
-            {
-                sqlite3_stmt* st = nullptr;
-                if (sqlite3_prepare_v2(roDb, "SELECT kind, item_id FROM deleted_builtins;", -1, &st, nullptr) == SQLITE_OK)
-                {
-                    while (sqlite3_step(st) == SQLITE_ROW)
-                    {
-                        const unsigned char* k = sqlite3_column_text(st, 0);
-                        const unsigned char* v = sqlite3_column_text(st, 1);
-                        if (k && v)
-                        {
-                            tombstones.emplace(ToLowerAscii(reinterpret_cast<const char*>(k)),
-                                               ToLowerAscii(reinterpret_cast<const char*>(v)));
-                        }
-                    }
-                    sqlite3_finalize(st);
-                }
-                sqlite3_close_v2(roDb);
-            }
-        }
-    }
-#endif
-    auto isTombstoned = [&](const char* kind, std::string_view id) -> bool {
-        return !tombstones.empty() && tombstones.count({kind, ToLowerAscii(TrimAscii(id))}) != 0;
-    };
 
     // Only the initial seed can run in parallel. Keep updates, tombstone
     // checks and all SQLite access on the caller. Density variants share a
@@ -1653,24 +1927,72 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
 
         // Non-destructive seeding: NEVER overwrite user-edited `.kicad_mod` on restart or upgrade!
         const std::filesystem::path expectedModPath = prettyDir / (fpName + ".kicad_mod");
-        if (overwrite_existing || !std::filesystem::exists(expectedModPath, fileEc))
+        const bool power = rec.package_family == "power_ind" && spec.package_type == "power_ind";
+        const auto uri = uriPrefix + "/" + fpName + ".wrl";
+        const bool install = overwrite_existing || !std::filesystem::exists(expectedModPath, fileEc);
+        // Migrate only byte-identical built-ins. Keep edited library and project copies intact.
+        const bool updateSilk = libNick == kLxFpDiscrete || libNick == kLxFpIcDual || libNick == kLxFpIcQuad ||
+                                (libNick == kLxFpUser && spec.package_type == "mod_esp32_s3");
+        if (!install && updateSilk &&
+            !std::filesystem::is_symlink(expectedModPath, fileEc) &&
+            std::filesystem::is_regular_file(expectedModPath, fileEc) &&
+            std::filesystem::file_size(expectedModPath, fileEc) < 65536)
         {
-            if (!lixteen::agent::WriteFootprintModFileWithModelDir(prettyDir, spec, modelDiskDir, uriPrefix, error))
+            std::ifstream in(expectedModPath, std::ios::binary);
+            const std::string old((std::istreambuf_iterator<char>(in)), {});
+            in.close();
+            // Only upgrade exact unmodified WROOM-1 templates. Project snapshots are immutable.
+            const bool oldModule = libNick == kLxFpUser && spec.package_type == "mod_esp32_s3" &&
+                (std::string_view("f92e2139052c1ac8c569647f54df814b4be36fcb8617cd2436570d828634e210") ==
+                     ToLowerAscii(lixteen::update::ComputeFileSha256Hex(expectedModPath)) ||
+                 std::string_view("358324c9ecdb518b8566bfb195f5d090ace6e10254e3919c43d4a88783bde74c") ==
+                     ToLowerAscii(lixteen::update::ComputeFileSha256Hex(expectedModPath)));
+            if (oldModule || lixteen::agent::MatchesPreviousStockChip(spec, uri, old) ||
+                (libNick == kLxFpDiscrete && IsSignedDiscreteV17(expectedModPath, fpName)))
             {
-                return false;
+                const auto text = lixteen::agent::SynthesizeKiCadFootprintMod(spec, nullptr, nullptr, nullptr, uri);
+                if (text.empty() || !ReplaceStockText(expectedModPath, text, error)) return false;
             }
         }
-
-        // Also emit a matching watertight ISO-10303-21 AP214 .step 3D CAD model for MCAD/STEP export
+        bool stockModel = install;
+        const bool chip = libNick == "LX_FP_Chip" && rec.package_family == "chip" &&
+            (fpName.starts_with("R_") || fpName.starts_with("C_") || fpName.starts_with("L_"));
+        if (libNick == kLxFpConn && fpName.starts_with("HDR_1x") && fpName.ends_with("_P2.54_V"))
+        {
+            // Repair each missing asset independently. Never truncate a user's
+            // existing model just because the corresponding .kicad_mod is gone.
+            for (const auto& row : stock::SingleHeaders())
+            {
+                if (row.fpid != rec.kicad_fpid) continue;
+                auto ensure = [&](const std::filesystem::path& path, const auto& render) {
+                    const auto type = std::filesystem::symlink_status(path, fileEc).type();
+                    if (type == std::filesystem::file_type::regular && !overwrite_existing) return true;
+                    if (type != std::filesystem::file_type::not_found && type != std::filesystem::file_type::regular)
+                    {
+                        if (error) *error = "单排库资源类型异常 " + PathToUtf8String(path);
+                        return false;
+                    }
+                    const auto text = render();
+                    return !text.empty() && ReplaceStockText(path, text, error);
+                };
+                return ensure(modelDiskDir / (fpName + ".wrl"), [&] { return row.Vrml(); }) &&
+                       ensure(modelDiskDir / (fpName + ".step"), [&] {
+                           return stock::ConnectorStep(fpName, false, row.pins, row.pitch);
+                       }) &&
+                       ensure(expectedModPath, [&] {
+                           return lixteen::agent::SynthesizeKiCadFootprintMod(spec, nullptr, nullptr, nullptr, uri);
+                       });
+            }
+        }
         const std::string baseFpStem = StripFootprintDensitySuffix(fpName);
         const std::filesystem::path stepPath = modelDiskDir / (baseFpStem + ".step");
-        if (!std::filesystem::exists(stepPath, fileEc))
+        auto legacyStep = [&]() -> std::string
         {
-            const bool usb = baseFpStem == "USB_C_16P_SMD_H";
+            const bool usb = baseFpStem == "USB_C_6P_HRO_31_M_17";
             if (usb || (baseFpStem.starts_with("HDR_1x") && baseFpStem.ends_with("_P2.54_V")))
             {
-                return WriteTextFileBinary(stepPath, stock::ConnectorStep(baseFpStem, usb,
-                                           rec.pin_count, rec.pitch_mm), error);
+                return stock::ConnectorStep(baseFpStem, usb,
+                                           rec.pin_count, rec.pitch_mm);
             }
             IpcFootprintParams ip;
             if (rec.package_family == "chip" || rec.package_family == "power_ind")
@@ -1719,11 +2041,143 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
                 ipRes.body_h_mm  = std::max(0.4, rec.body_h_mm);
                 ipRes.body_z_mm  = std::max(0.3, rec.body_z_mm > 0.05 ? rec.body_z_mm : 0.8);
             }
-            const std::string stepText = SynthesizeIpc7351StepAp214(ip, ipRes);
-            if (!stepText.empty())
+            return SynthesizeIpc7351StepAp214(ip, ipRes);
+        };
+        if ((defaultFps.contains(rec.kicad_fpid) || rec.footprint_id == "QFN-16" ||
+             rec.footprint_id == "D_SMA" || rec.footprint_id == "SOD-323") && !chip && !power)
+        {
+            const bool bare = fpName == "TP_D1.5_SMD";
+            std::vector<lixteen::agent::SynthFootprintPadInfo> pads;
+            const auto original = lixteen::agent::SynthesizeKiCadFootprintMod(spec, &pads, nullptr, nullptr, uri);
+            const auto target = bare ? lixteen::agent::SynthesizeKiCadFootprintMod(spec) : original;
+            auto matches = [&](const auto& path, const std::string& bytes) {
+                if (bytes.empty() || std::filesystem::is_symlink(path, fileEc) ||
+                    !std::filesystem::is_regular_file(path, fileEc) ||
+                    std::filesystem::file_size(path, fileEc) != bytes.size()) return false;
+                std::ifstream in(path, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(in), {}) == bytes;
+            };
+            const bool change = install || (bare && matches(expectedModPath, original));
+            if (!change && !matches(expectedModPath, target)) return true; // local edits
+            auto repair = [&](const auto& path, const std::string& text, const auto& prior) {
+                const auto type = std::filesystem::symlink_status(path, fileEc).type();
+                if (type == std::filesystem::file_type::regular)
+                {
+                    if (matches(path, text)) return true;
+                    if ((bare || !overwrite_existing) && !matches(path, prior())) return true;
+                    if (bare)
+                    {
+                        // Remove only a byte-identical obsolete stock body from model discovery.
+                        auto backup = path;
+                        backup += ".pre-v14";
+                        if (std::filesystem::exists(backup, fileEc)) return false;
+                        std::filesystem::rename(path, backup, fileEc);
+                        if (fileEc && error) *error = "无法归档旧测试点模型 " + PathToUtf8String(path);
+                        return !fileEc;
+                    }
+                }
+                else if (type != std::filesystem::file_type::not_found) return false;
+                return bare || (!text.empty() && ReplaceStockText(path, text, error));
+            };
+            auto legacyVrml = [&] { return lixteen::agent::StockFootprintVrml(spec); };
+            auto pair = bare ? stock::ModelPair{} :
+                    stock::PackagePreview(fpName, rec.body_w_mm, rec.body_h_mm, rec.body_z_mm, pads);
+            if (fpName == "CP_Elec_6.3x5.4") pair.wrl = legacyVrml();
+            if (!bare && (pair.wrl.empty() || pair.step.empty()))
             {
-                (void)WriteTextFileBinary(stepPath, stepText, nullptr);
+                if (error) *error = "内置封装模型参数不完整 " + fpName;
+                return false;
             }
+            return repair(modelDiskDir / (fpName + ".wrl"), pair.wrl, legacyVrml) &&
+                   repair(stepPath, pair.step, legacyStep) &&
+                   (!change || ReplaceStockText(expectedModPath, target, error));
+        }
+        if (install && (power || chip))
+        {
+            const auto text = lixteen::agent::SynthesizeKiCadFootprintMod(spec, nullptr, nullptr, nullptr, uri);
+            if (!WriteTextFileBinary(expectedModPath, text, error)) return false;
+        }
+        else if (install)
+        {
+            if (!lixteen::agent::WriteFootprintModFileWithModelDir(prettyDir, spec, modelDiskDir, uriPrefix, error))
+            {
+                return false;
+            }
+        }
+
+        else if ((libNick == "LX_FP_Chip" || libNick == "LX_FP_Power_Ind") &&
+                 (fpName.starts_with("R_") ||
+                 fpName.starts_with("C_") || fpName.starts_with("L_")) &&
+                 !std::filesystem::is_symlink(expectedModPath) &&
+                 std::filesystem::file_size(expectedModPath, fileEc) < 65536)
+        {
+            std::ifstream in(expectedModPath, std::ios::binary);
+            const std::string old((std::istreambuf_iterator<char>(in)), {});
+            in.close();
+            const auto text = lixteen::agent::SynthesizeKiCadFootprintMod(spec, nullptr, nullptr, nullptr, uri);
+            stockModel = text == old || lixteen::agent::MatchesPreviousStockChip(spec, uri, old);
+            if (stockModel && text != old && !ReplaceStockText(expectedModPath, text, error)) return false;
+        }
+        else if (IsLegacyHdLandPattern(expectedModPath, fpName))
+        {
+            const auto text = lixteen::agent::SynthesizeKiCadFootprintMod(
+                spec, nullptr, nullptr, nullptr, uriPrefix + "/" + fpName + ".wrl");
+            if (!ReplaceStockText(expectedModPath, text, error)) return false;
+        }
+
+        if ((power || chip) && stockModel)
+        {
+            // The land pattern, courtyard and model envelope have different jobs. Emit both
+            // formats from one physical envelope. Match legacy bytes before replacing either.
+            auto ip = MakeDefaultIpcFootprintParams(IpcPackageArchetype::Chip2Pin);
+            IpcFootprintResult envelope;
+            envelope.ok = true;
+            envelope.resolved_name = fpName;
+            envelope.body_w_mm = rec.body_w_mm;
+            envelope.body_h_mm = rec.body_h_mm;
+            envelope.body_z_mm = rec.body_z_mm;
+            const auto update = [&](bool step, bool variant) {
+                const auto file = modelDiskDir / (envelope.resolved_name + (step ? ".step" : ".wrl"));
+                std::error_code ec;
+                if (std::filesystem::is_symlink(file, ec)) return true;
+                if (std::filesystem::exists(file, ec) && !overwrite_existing)
+                {
+                    if (variant || (step && !fpName.ends_with("_0201")) ||
+                        !std::filesystem::is_regular_file(file, ec) ||
+                        std::filesystem::file_size(file, ec) > 65536) return true;
+                    std::ifstream input(file, std::ios::binary);
+                    const std::string old((std::istreambuf_iterator<char>(input)), {});
+                    input.close();
+                    if (step)
+                    {
+                        auto legacy = envelope;
+                        legacy.body_h_mm = 0.40;
+                        legacy.body_z_mm = 0.30;
+                        if (old != SynthesizeIpc7351StepAp214(ip, legacy)) return true;
+                    }
+                    else if (!lixteen::agent::MatchesPreviousStockVrml(spec, old)) return true;
+                }
+                const auto text = step ? SynthesizeIpc7351StepAp214(ip, envelope)
+                                       : SynthesizeIpc7351Vrml2(ip, envelope);
+                return !text.empty() && ReplaceStockText(file, text, error);
+            };
+            if (!update(false, false) || !update(true, false)) return false;
+            if (const auto it = variants.find(rec.footprint_id); it != variants.end())
+            {
+                for (const auto& [stem, height] : it->second)
+                {
+                    envelope.resolved_name = stem;
+                    envelope.body_z_mm = height;
+                    if (!update(false, true) || !update(true, true)) return false;
+                }
+            }
+            return true;
+        }
+
+        if (!std::filesystem::exists(stepPath, fileEc))
+        {
+            const auto text = legacyStep();
+            return !text.empty() && WriteTextFileBinary(stepPath, text, error);
         }
         return true;
     };
@@ -1748,6 +2202,28 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
         return false;
     }
 
+    // Retire only the stock mislabelled 16P item. Keep a recoverable file outside the scan extension.
+    const auto obsoleteUsb = footprintsDir / "LX_FP_Conn.pretty" / "USB_C_16P_SMD_H.kicad_mod";
+    if (std::filesystem::is_regular_file(obsoleteUsb, ec) &&
+        ToLowerAscii(lixteen::update::ComputeFileSha256Hex(obsoleteUsb)) ==
+            "919eb26c008f5e426218706f6415ea9df98ad0a397c2c4c179812d6ed57a89de")
+    {
+        auto backup = obsoleteUsb;
+        backup += ".1.1.2.bak";
+        if (std::filesystem::exists(backup, ec) || ec)
+        {
+            if (out_err) *out_err = "旧版 USB-C 备份已存在，请核对 " + PathToUtf8String(backup);
+            return false;
+        }
+        std::filesystem::rename(obsoleteUsb, backup, ec);
+        if (ec)
+        {
+            if (out_err) *out_err = "无法归档旧版 USB-C 文件 " + ec.message();
+            return false;
+        }
+    }
+    ec.clear();
+
     // 2. Unified Lixteen Standard Symbol Libraries (8 LX_SYM_* libraries — functional topology & multi-unit MCUs)
     std::map<std::string, std::vector<lixteen::agent::SynthSymbolSpec>> symLibBuckets;
     std::map<std::string, std::set<std::string>>                        symLibSeen;
@@ -1769,8 +2245,12 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
         if (!symLibSeen[libNick].insert(low).second) return;
         if (!sp.default_footprint.empty() && sp.default_footprint.find(':') == std::string::npos)
         {
-            const auto normFp = NormalizeFootprintNameToLixteenStandard(sp.default_footprint);
-            sp.default_footprint = normFp.full_fpid;
+            // Resolve the registered identifier, not a guess from a size token.
+            const auto& catalog = BuiltinFootprintCatalog();
+            const auto found = std::find_if(catalog.begin(), catalog.end(), [&](const auto& fp) {
+                return fp.footprint_id == sp.default_footprint;
+            });
+            if (found != catalog.end()) sp.default_footprint = found->kicad_fpid;
         }
         symLibBuckets[libNick].push_back(std::move(sp));
     };
@@ -1819,12 +2299,10 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
             pushSymToLib(libNick, std::move(sp));
         }
     }
-    for (int n = 2; n <= 16; ++n)
+    for (const auto& row : stock::SingleHeaders())
     {
-        char buf[32] = {};
-        std::snprintf(buf, sizeof(buf), "Conn_01x%02d", n);
         lixteen::agent::SynthSymbolSpec sp;
-        if (lixteen::agent::TryBuildBuiltinSymbolSpec(buf, sp))
+        if (lixteen::agent::TryBuildBuiltinSymbolSpec(row.symbol, sp))
         {
             pushSymToLib(kLxSymConnMech, std::move(sp));
         }
@@ -1858,6 +2336,56 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
             // while seamlessly appending newly introduced non-tombstoned standard symbols (e.g. C_Electrolytic, C_Tantalum)!
             if (libNick != kLxSymUser && !specs.empty())
             {
+                // Match the entire old entry. Preserve neighbouring additions and edited symbols.
+                bool updated = false;
+                for (const auto& sp : specs)
+                {
+                    const auto current = lixteen::agent::SynthesizeKiCadSymbolEntry(sp);
+                    const auto replaceEntry = [&](const auto& previous) {
+                        if (previous.empty() || previous == current) return;
+                        const auto pos = existingSymContent.find(previous);
+                        if (pos == std::string::npos) return;
+                        existingSymContent.replace(pos, previous.size(), current);
+                        updated = true;
+                    };
+                    if (stock::PlainPassive(libNick + ":" + sp.name))
+                    {
+                        auto previous = sp;
+                        previous.default_footprint = "LX_FP_Chip:" + sp.name + (sp.name == "L" ? "_0805" : "_0603");
+                        replaceEntry(lixteen::agent::SynthesizeKiCadSymbolEntry(previous));
+                        replaceEntry(lixteen::agent::PreviousStockSymbolEntry(previous, true));
+                        replaceEntry(lixteen::agent::PreviousStockSymbolEntry(previous));
+                    }
+                    if (sp.name == "MCU_Generic_16" || sp.name == "Crystal" || sp.name == "SW_Push")
+                    {
+                        auto old = sp;
+                        if (sp.name == "MCU_Generic_16")
+                        {
+                            old.default_value = "MCU_QFN16";
+                            old.description = "Generic 16-pin Microcontroller";
+                            old.default_footprint = "LX_FP_IC_Quad:QFN-16_3x3_P0.5";
+                        }
+                        else
+                            old.default_footprint = sp.name == "Crystal" ?
+                                "LX_FP_Crystal_Sw:XTAL_SMD_3225_4P" : "LX_FP_Chip:R_0805";
+                        replaceEntry(lixteen::agent::SynthesizeKiCadSymbolEntry(old));
+                        replaceEntry(lixteen::agent::PreviousStockSymbolEntry(old, true));
+                        replaceEntry(lixteen::agent::PreviousStockSymbolEntry(old));
+                    }
+                    if (sp.name.starts_with("Conn_01x"))
+                        replaceEntry(lixteen::agent::PreviousStockSymbolEntry(
+                            sp, lixteen::agent::StockSymbolLayout::V11));
+                    replaceEntry(lixteen::agent::PreviousStockSymbolEntry(sp, true));
+                    replaceEntry(lixteen::agent::PreviousStockSymbolEntry(sp));
+                    if (sp.name == "USB_C_Power" || sp.name == "W25Q32" || sp.name == "TP4056")
+                    {
+                        auto legacy = sp;
+                        legacy.default_footprint = sp.name == "USB_C_Power"
+                            ? "LX_FP_Conn:USB_C_16P_SMD_H" : "LX_FP_IC_Dual:SOIC-8_3.9x4.9_P1.27";
+                        replaceEntry(lixteen::agent::PreviousStockSymbolEntry(legacy));
+                    }
+                }
+                if (updated && !ReplaceStockText(symPath, existingSymContent, out_err)) return false;
                 std::vector<lixteen::agent::SynthSymbolSpec> missingSpecs;
                 for (const auto& sp : specs)
                 {
@@ -1868,7 +2396,7 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
                 }
                 if (!missingSpecs.empty())
                 {
-                    (void)lixteen::agent::UpsertSymbolsIntoKiCadSymLib(symPath, missingSpecs, nullptr);
+                    if (!lixteen::agent::UpsertSymbolsIntoKiCadSymLib(symPath, missingSpecs, out_err)) return false;
                 }
             }
             continue;
@@ -1951,10 +2479,10 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
             templateDir / "fp-lib-table",
             false,
             {
-                {kLxFpChip,      "Lixteen 片式无源封装库 (含标准与高密 _HD · 0.10mm 细丝印 + 3D)"},
+                {kLxFpChip,      "Lixteen 片式无源封装库 (标准封装 · 0.10mm 细丝印 + 3D)"},
                 {kLxFpDiscrete,  "Lixteen 分立半导体封装库 (SOT/SOD/SMA/TO/LED + 3D)"},
-                {kLxFpIcDual,    "Lixteen 双边 IC 封装库 (SOIC/MSOP/TSSOP/DFN + _HD + 3D)"},
-                {kLxFpIcQuad,    "Lixteen 四边与阵列 IC 封装库 (QFN/LQFP/BGA + _HD + 3D)"},
+                {kLxFpIcDual,    "Lixteen 双边 IC 封装库 (SOIC/MSOP/TSSOP/DFN + 3D)"},
+                {kLxFpIcQuad,    "Lixteen 四边与阵列 IC 封装库 (QFN/LQFP/BGA + 3D)"},
                 {kLxFpPowerInd,  "Lixteen 功率屏蔽电感与电源模块封装库 (+ 3D)"},
                 {kLxFpConn,      "Lixteen 连接器封装库 (排针/USB-C/FPC/XH/GH + 3D)"},
                 {kLxFpCrystalSw, "Lixteen 晶振/按键/测试点/定位孔封装库 (+ 3D)"},
@@ -1964,6 +2492,7 @@ bool ExportBuiltinStockLibraries(const std::filesystem::path& share_kicad_root,
         return false;
     }
 
+    if (!checkStockLinks(out_err)) return false;
     (void)WriteTextFileBinary(stampPath, expectedStamp + "\n", nullptr);
     return true;
 }

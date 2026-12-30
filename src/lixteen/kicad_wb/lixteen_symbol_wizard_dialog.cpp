@@ -1,4 +1,5 @@
 #include "kicad_wb/lixteen_symbol_wizard_dialog.h"
+#include "kicad_wb/dual_header_preview.h"
 #include "kicad_wb/lixteen_footprint_wizard_dialog.h"
 #include "kicad_wb/lixteen_workbench_host.h"
 #include "kicad_wb/lixteen_wx_util.h"
@@ -157,12 +158,14 @@ public:
     void SetData(const std::string& aSymName,
                  const std::string& aPrefix,
                  const std::string& aValue,
-                 const library::SymbolPreviewGeometry& aGeom)
+                 const library::SymbolPreviewGeometry& aGeom,
+                 bool aConnector)
     {
         m_symName = aSymName;
         m_prefix  = aPrefix;
         m_value   = aValue;
         m_geom    = aGeom;
+        m_connector = aConnector;
         Refresh(false);
     }
 
@@ -253,6 +256,15 @@ private:
         gc->GetTextExtent(refStr, &tw, &th);
         gc->DrawText(refStr, bx0 + (bw - tw) * 0.5, std::max(4.0, topClearY - th - FromDIP(6)));
 
+        const bool dual = m_geom.left_count > 0 && m_geom.left_count == m_geom.right_count &&
+                          std::abs(m_geom.body_w_mm - 5.08) < 1e-5;
+        const bool single = (m_geom.left_count == 0) != (m_geom.right_count == 0);
+        const bool numberedHeader = m_connector && (dual || single) &&
+            !m_geom.top_count && !m_geom.bottom_count &&
+            std::all_of(m_geom.pins.begin(), m_geom.pins.end(), [](const auto& p) {
+                return !p.number.empty() && p.name == p.number && p.electrical_type == "passive";
+            });
+
         // Draw every pin with group tint & diff-pair badge
         wxFont pinFont = GetFont();
         pinFont.SetPointSize(std::clamp(static_cast<int>(scale * 0.95), 6, 9));
@@ -274,6 +286,14 @@ private:
             gc->SetBrush(wxBrush(pCol));
             gc->SetPen(*wxTRANSPARENT_PEN);
             gc->DrawEllipse(px - 2.2, py - 2.2, 4.4, 4.4);
+
+            if (numberedHeader)
+            {
+                gc->SetFont(pinFont, pCol);
+                DrawHeaderNumber(*gc, Wx(p.number), ax, ay, agent::kSchGrid100MilMm * scale,
+                                 p.side == "left", m_geom.pins.size());
+                continue;
+            }
 
             // Pin number + name
             const wxString nLbl = Wx(p.name);
@@ -333,6 +353,7 @@ private:
     }
 
     bool                           m_dark = true;
+    bool                           m_connector = false;
     std::string                    m_symName;
     std::string                    m_prefix;
     std::string                    m_value;
@@ -354,6 +375,9 @@ LIXTEEN_SYMBOL_WIZARD_DIALOG::LIXTEEN_SYMBOL_WIZARD_DIALOG(
     , m_dark(aHost ? aHost->IsDarkWorkbenchTheme() : true)
 {
     auto* root = new wxBoxSizer(wxVERTICAL);
+
+    const bool personal=aInitialPreset=="@personal";
+    if (personal) SetTitle(Wx("新建个人符号"));
 
     // 1. Header
     {
@@ -414,7 +438,7 @@ LIXTEEN_SYMBOL_WIZARD_DIALOG::LIXTEEN_SYMBOL_WIZARD_DIALOG(
     m_metaCard = new MacCardPanel(this, 10);
     {
         auto* cs = new wxBoxSizer(wxVERTICAL);
-        auto* sec = new wxStaticText(m_metaCard, wxID_ANY, wxString::FromUTF8("1. 符号信息、BOM 料号与关联封装"));
+        auto* sec = new wxStaticText(m_metaCard, wxID_ANY, personal ? Wx("1. 符号信息") : Wx("符号信息、型号与封装"));
         wxFont sf = sec->GetFont();
         sf.SetWeight(wxFONTWEIGHT_BOLD);
         sec->SetFont(sf);
@@ -426,12 +450,17 @@ LIXTEEN_SYMBOL_WIZARD_DIALOG::LIXTEEN_SYMBOL_WIZARD_DIALOG(
         g->AddGrowableCol(2, 1);
         g->Add(makeInput(m_metaCard, "符号名", m_symNameCtrl), 1, wxEXPAND);
         g->Add(makeInput(m_metaCard, "位号前缀", m_prefixCtrl, 60), 1, wxEXPAND);
-        g->Add(makeInput(m_metaCard, "默认值/型号", m_valueCtrl), 1, wxEXPAND);
+        g->Add(makeInput(m_metaCard, personal ? "符号默认值" : "默认值/型号", m_valueCtrl), 1, wxEXPAND);
+        if (!personal)
+        {
         g->Add(makeInput(m_metaCard, "MPN 厂商料号", m_mpnCtrl), 1, wxEXPAND);
         g->Add(makeInput(m_metaCard, "LCSC 编号", m_lcscCtrl), 1, wxEXPAND);
         g->Add(makeInput(m_metaCard, "制造商", m_mfrCtrl), 1, wxEXPAND);
+        }
         cs->Add(g, 0, wxEXPAND | wxBOTTOM, FromDIP(6));
 
+        if (!personal)
+        {
         auto* fpRow = new wxBoxSizer(wxHORIZONTAL);
         fpRow->Add(makeInput(m_metaCard, "关联 PCB 封装 (库:封装名)", m_fpCtrl, 220), 1, wxEXPAND | wxRIGHT, FromDIP(6));
 
@@ -454,6 +483,7 @@ LIXTEEN_SYMBOL_WIZARD_DIALOG::LIXTEEN_SYMBOL_WIZARD_DIALOG(
         cs->Add(fpRow, 0, wxEXPAND | wxBOTTOM, FromDIP(4));
 
         cs->Add(makeInput(m_metaCard, "Datasheet 数据手册链接（可选）", m_dsCtrl, 360), 0, wxEXPAND);
+        }
 
         auto* wrap = new wxBoxSizer(wxVERTICAL);
         wrap->Add(cs, 1, wxEXPAND | wxALL, FromDIP(10));
@@ -643,7 +673,20 @@ LIXTEEN_SYMBOL_WIZARD_DIALOG::LIXTEEN_SYMBOL_WIZARD_DIALOG(
     SetMinSize(FromDIP(wxSize(960, 640)));
     SetSize(FromDIP(wxSize(1120, 730)));
 
-    LoadPreset(aInitialPreset);
+    if (personal)
+    {
+        m_titleLbl->SetLabel(Wx("新建个人符号"));
+        m_subLbl->SetLabel(Wx("先定义引脚与图形。保存后可关联型号，也可在器件详情中替换原符号。"));
+        m_targetLibMode=2;
+        m_targetSeg->Hide();
+        m_saveAndPlaceBtn->Hide();
+        m_saveBtn->SetLabel(Wx("保存个人符号"));
+        m_statusLbl->SetLabel(Wx("保存到个人符号库，可跨工程复用"));
+        LoadPreset("mcu_32");
+        m_symNameCtrl->Clear();
+        m_valueCtrl->Clear();
+    }
+    else LoadPreset(aInitialPreset);
     applyTheme(m_dark);
     LixteenApplyAppWindowIcon(this);
     LixteenApplyWindowChromeTheme(this);
@@ -753,11 +796,12 @@ void LIXTEEN_SYMBOL_WIZARD_DIALOG::SetMetadata(const std::string& aSymName,
 void LIXTEEN_SYMBOL_WIZARD_DIALOG::refreshPinListAndPreview()
 {
     const auto spec = collectSpecFromUi();
-    (void)library::BuildSynthSymbolSpecFromTable(spec, &m_previewGeom);
+    const auto generated = library::BuildSynthSymbolSpecFromTable(spec, &m_previewGeom);
 
     if (m_pinListBox) m_pinListBox->RefreshCount();
     if (m_previewCanvas)
-        m_previewCanvas->SetData(spec.symbol_name, spec.reference_prefix, spec.default_value, m_previewGeom);
+        m_previewCanvas->SetData(spec.symbol_name, spec.reference_prefix, spec.default_value,
+                                 m_previewGeom, generated.archetype == "connector");
 
     if (m_pinBadge)
     {
@@ -777,7 +821,7 @@ void LIXTEEN_SYMBOL_WIZARD_DIALOG::refreshPinListAndPreview()
            << "  ·  顶(电源) " << m_previewGeom.top_count << "  ·  底(GND) " << m_previewGeom.bottom_count
            << "   |   符号框 " << static_cast<int>(std::round(m_previewGeom.body_w_mm))
            << "×" << static_cast<int>(std::round(m_previewGeom.body_h_mm)) << " mm\n"
-           << "关联封装：" << (spec.footprint_fpid.empty() ? "未指定（可点击左侧「选封装」或「IPC新建」自动绑定）" : spec.footprint_fpid);
+           << (m_targetLibMode==2 ? "个人符号 · 可复用" : "关联封装：") << (m_targetLibMode==2 ? "" : spec.footprint_fpid.empty() ? "未指定（可点击左侧「选封装」或「IPC新建」自动绑定）" : spec.footprint_fpid);
         m_summaryLbl->SetLabel(Wx(os.str()));
     }
     if (m_summaryCard) m_summaryCard->Layout();
@@ -848,11 +892,23 @@ bool LIXTEEN_SYMBOL_WIZARD_DIALOG::TriggerGenerateAndSave(bool aWriteToProjectLi
         if (aOutErr) *aOutErr = "工作台宿主未就绪";
         return false;
     }
-    const auto spec = collectSpecFromUi();
+    auto spec = collectSpecFromUi();
+    const bool personal=m_targetLibMode==2;
+    if (personal)
+    {
+        if (m_symNameCtrl->GetValue().Strip(wxString::both).empty())
+        {
+            if (aOutErr) *aOutErr="请填写个人符号的名称";
+            return false;
+        }
+        spec.footprint_fpid.clear();
+        spec.category=spec.reference_prefix=="J" ? "connector_mech" : "custom";
+        aWriteToProjectLib=false;
+    }
     std::string symLibId, partId, err;
     std::filesystem::path symLibPath;
     if (!m_host->GenerateAndRegisterTabularSymbol(
-            spec, aWriteToProjectLib, symLibId, partId, symLibPath, &err))
+            spec, aWriteToProjectLib, symLibId, partId, symLibPath, &err, personal))
     {
         if (aOutErr) *aOutErr = err;
         return false;
@@ -864,7 +920,8 @@ bool LIXTEEN_SYMBOL_WIZARD_DIALOG::TriggerGenerateAndSave(bool aWriteToProjectLi
     {
         (void)m_host->PlaceDatabasePartInSchematic(partId, false);
     }
-    setStatus(Wx("✓ 已生成符号 " + symLibId + " 并写入本地 SQLite BOM 物料库 (" + partId + ")"));
+    if (personal) setStatus(Wx("已保存个人符号 "+symLibId));
+    else setStatus(Wx("✓ 已生成符号 " + symLibId + " 并写入本地 SQLite BOM 物料库 (" + partId + ")"));
     return true;
 }
 

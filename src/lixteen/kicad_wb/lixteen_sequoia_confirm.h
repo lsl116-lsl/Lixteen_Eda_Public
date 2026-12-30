@@ -444,7 +444,9 @@ inline bool ShowSequoiaTextPrompt(wxWindow*          aParent,
     {
         return false;
     }
-    const wxScopedCharBuffer utf8 = input->GetValue().ToUTF8();
+    // The scoped buffer can borrow memory from its wxString on Windows.
+    const wxString text = input->GetValue();
+    const wxScopedCharBuffer utf8 = text.ToUTF8();
     aOutValue = utf8 ? std::string(utf8.data(), utf8.length()) : std::string();
     return true;
 }

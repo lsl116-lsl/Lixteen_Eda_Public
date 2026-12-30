@@ -1,9 +1,11 @@
 #include "kicad_wb/lixteen_parts_preview_widgets.h"
 #include "kicad_wb/parts_db/parts_preview_internal.h"
+#include "kicad_wb/dual_header_preview.h"
 #include "kicad_wb/lixteen_mac_widgets.h"
 #include "lixteen/util/fs.h"
 #include "lixteen/util/str.h"
 
+#include <lixteen_ui_fonts.h>
 #include <wx/dcbuffer.h>
 #include <wx/dcclient.h>
 #include <wx/dcmemory.h>
@@ -860,6 +862,29 @@ int PartSymbolPreviewCanvas::SetPartSymbol(const library::PartRecord* aPart,
             }
         }
 
+        // Built-in ICs and connectors used a fixed-pixel sketch (and truncated long rows).
+        // Respect saved symbol geometry, including custom lengths. Before first export the
+        // same renderer can consume the generated definition without writing a library.
+        if (isBuiltinLib && m_hasSpec && !m_hasRealGeom && !m_missingDiskSym &&
+            (m_spec.archetype == "ic" || m_spec.archetype == "connector" || m_spec.archetype == "usb_c_power"))
+        {
+            agent::SynthSymbolSpec parsed;
+            RealKiCadSymbolGeom geometry;
+            bool ok = !aSymLibPathUtf8.empty() && !symName.empty() &&
+                TryParseKiCadSymFileForPreview(aSymLibPathUtf8, symName, parsed, geometry);
+            if (!ok && aSymLibPathUtf8.empty() && !m_spec.name.empty() && !m_spec.pins.empty())
+            {
+                const auto entry = agent::SynthesizeKiCadSymbolEntry(m_spec);
+                ok = ParseKiCadSymBlockFromContent("(kicad_symbol_lib\n" + entry + "\n)",
+                                                   m_spec.name, parsed, geometry);
+            }
+            if (ok && geometry.valid)
+            {
+                m_realGeom = std::move(geometry);
+                m_hasRealGeom = true;
+            }
+        }
+
         for (const auto& p : m_spec.pins)
             m_maxUnits = std::max(m_maxUnits, std::max(1, p.unit));
         for (const auto& p : m_realGeom.pins)
@@ -1104,7 +1129,23 @@ void PartSymbolPreviewCanvas::paintRealKiCadSymbol(wxGraphicsContext& gc, const 
     wxFont numF = GetFont();
     numF.SetPointSize(6);
 
-    // 6. Draw EVERY SINGLE PIN lead + terminal dot (ZERO truncation!)
+    const bool stockBlock = m_symbolIdLabel.starts_with("LX_SYM_") &&
+        (m_spec.archetype == "connector" || m_spec.archetype == "usb_c_power" || m_spec.archetype == "ic");
+    const bool stockContacts = stockBlock && m_spec.archetype != "ic" &&
+        !m_realGeom.polylines.empty() && !m_realGeom.circles.empty();
+    if (stockBlock && minPinDistPx >= FromDIP(13))
+    {
+        pinF = LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::CAPTION, wxFONTWEIGHT_NORMAL);
+        numF = LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::BADGE_MICRO, wxFONTWEIGHT_NORMAL);
+    }
+    const bool numberedHeader = m_realGeom.hidePinNumbers && !m_realGeom.hidePinNames &&
+        !activePins.empty() && std::all_of(activePins.begin(), activePins.end(), [](const auto* p) {
+            return !p->number.empty() && p->number == p->name &&
+                   std::abs(p->length - agent::kSchGrid100MilMm) < 1e-5 &&
+                   ((p->angDeg == 0 && p->x < 0) || (p->angDeg == 180 && p->x > 0));
+        });
+
+    // 6. Draw every pin lead and its outer electrical endpoint.
     for (std::size_t idx = 0; idx < activePins.size(); ++idx)
     {
         const auto& p = *activePins[idx];
@@ -1126,7 +1167,15 @@ void PartSymbolPreviewCanvas::paintRealKiCadSymbol(wxGraphicsContext& gc, const 
 
         const bool drawLabel = (labelStride == 1) || (idx == 0) || (idx + 1 == activePins.size()) ||
                                (idx % static_cast<std::size_t>(labelStride) == 0);
-        if (!drawLabel || p.hidden) continue;
+        if (p.hidden) continue;
+        if (numberedHeader)
+        {
+            gc.SetFont(pinF, txtFg);
+            DrawHeaderNumber(gc, wxString::FromUTF8(p.number), sx1, sy1, 2.54 * scale,
+                             p.x < 0, activePins.size());
+            continue;
+        }
+        if (!drawLabel) continue;
 
         const int ai = ((static_cast<int>(std::lround(p.angDeg)) % 360) + 360) % 360;
 
@@ -1153,8 +1202,10 @@ void PartSymbolPreviewCanvas::paintRealKiCadSymbol(wxGraphicsContext& gc, const 
             const wxString nm = wxString::FromUTF8(p.name);
             double tw = 0, th = 0, td = 0, te = 0;
             gc.GetTextExtent(nm, &tw, &th, &td, &te);
-            if (ai == 0)       gc.DrawText(nm, sx1 + FromDIP(3), sy1 - th * 0.5);
-            else if (ai == 180) gc.DrawText(nm, sx1 - tw - FromDIP(3), sy1 - th * 0.5);
+            // Only older symbols have the extra contact rail.
+            const double inset = FromDIP(3) + (stockContacts ? 0.762 * scale : 0.0);
+            if (ai == 0)       gc.DrawText(nm, sx1 + inset, sy1 - th * 0.5);
+            else if (ai == 180) gc.DrawText(nm, sx1 - tw - inset, sy1 - th * 0.5);
             else if (ai == 270) gc.DrawText(nm, sx1 - tw * 0.5, sy1 + FromDIP(2));
             else                gc.DrawText(nm, sx1 - tw * 0.5, sy1 - th - FromDIP(2));
         }
@@ -1190,6 +1241,23 @@ void PartSymbolPreviewCanvas::paintRealKiCadSymbol(wxGraphicsContext& gc, const 
         }
     }
 
+    if (stockBlock)
+    {
+        const auto value = m_partValue.empty() ? m_spec.default_value : m_partValue;
+        const auto title = wxString::FromUTF8(m_spec.reference_prefix + "? · " + value);
+        const int left = FromDIP(46);
+        const int right = sz.x - FromDIP(std::abs(m_zoom - 1.0) > 0.02 ? 78 : 42);
+        if (right > left + FromDIP(30))
+        {
+            gc.PushState();
+            gc.SetFont(LixteenMakeRoleFont(LIXTEEN_FONT_ROLE::BADGE_MICRO), refFg);
+            double w, h;
+            gc.GetTextExtent(title, &w, &h);
+            gc.Clip(left, FromDIP(4), right - left, FromDIP(18));
+            gc.DrawText(title, (std::max)(double(left), right - w), (padTop - h) * 0.5);
+            gc.PopState();
+        }
+    }
     // 7. Bottom-left concise pin count
     {
         gc.SetFont(numF, numFg);

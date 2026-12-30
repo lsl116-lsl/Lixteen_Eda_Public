@@ -99,7 +99,7 @@ public:
     /**
      * Test if footprint should be displayed in relation to attributes and the flags.
      */
-    bool IsFootprintShown( const FOOTPRINT* aFootprint ) const;
+    bool IsFootprintShown( const FOOTPRINT* aFootprint, int aInferredMount = 0 ) const;
 
     void SetCrossProbeTargets( const std::vector<std::string>& aFootprintRefsUtf8,
                                const std::vector<int>&         aNetCodes );

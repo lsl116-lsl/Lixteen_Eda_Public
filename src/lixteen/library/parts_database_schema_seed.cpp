@@ -1,4 +1,5 @@
 #include "library/parts_database_internal.h"
+#include "lixteen/library/stock_single_header.h"
 #include "lixteen/library/stock_envelopes.h"
 #include "lixteen/agent/sch_synthesis.h"
 #include "lixteen/fab/fab_exporter.h"
@@ -154,7 +155,7 @@ const std::vector<SymbolRecord>& BuiltinSymbolCatalog()
             {kLxSymPowerIc, "LM2596S", "3A 40V 降压稳压器 LM2596S (TO-263-5)", "power_ic", "lm2596 lm2596s buck 40v to263"},
             {kLxSymPowerIc, "TP4056", "单节锂电线性充电 IC (TP4056)", "power_ic", "tp4056 charger 锂电池 充电"},
             // MCU / MPU
-            {kLxSymMcuMpu, "MCU_Generic_16", "通用 16 脚微控制器 (QFN-16)", "mcu_mpu", "mcu 16pin qfn16 微控制器"},
+            {kLxSymMcuMpu, "MCU_Generic_16", "示例 MCU · 16 脚（仅绘图）", "mcu_mpu", "mcu 16pin 示例 微控制器"},
             {kLxSymMcuMpu, "CH32V003F4U6_QFN20", "RISC-V 微控制器 CH32V003F4U6 (QFN-20)", "mcu_mpu", "ch32v003 risc-v wch qfn20 mcu"},
             {kLxSymMcuMpu, "STM32G031K8U6_QFN32", "STM32G031K8U6 (QFN-32 功能排脚)", "mcu_mpu", "stm32 stm32g0 cortex-m0+ qfn32 mcu"},
             {kLxSymMcuMpu, "STM32F103C8T6_LQFP48", "STM32F103C8T6 (LQFP-48 · 2分区)", "mcu_mpu", "stm32 stm32f103 cortex-m3 lqfp48 分区"},
@@ -221,14 +222,12 @@ const std::vector<SymbolRecord>& BuiltinSymbolCatalog()
             addSpec(m.lib_nick, m.name, m.display_name, m.category, m.keywords);
         }
 
-        // Standard single-row connectors Conn_01x02 .. Conn_01x08
-        for (int n : {2, 3, 4, 6, 8})
+        for (const auto& row : stock::SingleHeaders())
         {
-            char nm[32]{};
-            std::snprintf(nm, sizeof(nm), "Conn_01x%02d", n);
-            const std::string disp = "单排连接器 / 排针 1×" + std::to_string(n) + "P (" + nm + ")";
-            const std::string kw   = "conn header pinheader 排针 连接器 " + std::to_string(n) + "pin";
-            addSpec(kLxSymConnMech, nm, disp.c_str(), "connector", kw.c_str());
+            const auto pins = std::to_string(row.pins);
+            const auto disp = "单排连接器 / 排针 1×" + pins + "P (" + row.symbol + ")";
+            const auto kw = "conn header pinheader 排针 连接器 " + pins + "pin";
+            addSpec(kLxSymConnMech, row.symbol.c_str(), disp.c_str(), "connector", kw.c_str());
         }
         return out;
     }();
@@ -302,13 +301,15 @@ const std::vector<FootprintRecord>& BuiltinFootprintCatalog()
             {"D_SMA", "SMA", "功率贴片二极管 SMA (DO-214AC)", "sot_sod", "SMD", 2, 4.00, 4.30, 2.60, "N", "sma do-214ac diode ss34 smb 大电流 肖特基", "SS34 肖特基 / SMBJ TVS 常用 SMA 功率二极管", "LX_FP_Discrete:SMA", "builtin", {}},
             {"TO-252-2", "TO-252", "功率贴片 TO-252-2 (DPAK)", "sot_sod", "SMD", 3, 2.28, 6.60, 6.10, "N", "to252 to-252 dpak mosfet 功率管 ldo 散热", "大电流功率 MOS / 稳压器标准 DPAK 散热封装", "LX_FP_Discrete:TO-252-2", "builtin", {}},
             {"TO-263-5", "TO-263-5", "功率贴片 TO-263-5 (D2PAK-5)", "sot_sod", "SMD", 5, 1.70, 10.16, 8.90, "N", "to263 to-263-5 d2pak lm2596 功率稳压器 散热", "LM2596S 等 3A 开关稳压器标准 5 脚 D2PAK 散热封装 (散热片=3脚)", "LX_FP_Discrete:TO-263-5", "builtin", {}},
-            {"SOT-23-3", "SOT-23-3", "小信号三极管 / MOS SOT-23-3", "sot_sod", "SMD", 3, 0.95, 2.90, 1.30, "N", "sot23 sot-23 mos bjt ao3400 3904 场效应管 三极管", "标准 3 脚小外形 SOT-23 封装 (MOS/BJT/基准源)", "LX_FP_Discrete:SOT-23-3", "builtin", {}},
+            {"SOT-23-3", "SOT-23-3", "小信号三极管 / MOS SOT-23-3", "sot_sod", "SMD", 3, 1.90, 2.90, 1.30, "N", "sot23 sot-23 mos bjt ao3400 3904 场效应管 三极管", "标准 3 脚小外形 SOT-23 封装 (MOS/BJT/基准源)", "LX_FP_Discrete:SOT-23-3", "builtin", {}},
             {"SOT-23-5", "SOT-23-5", "5 脚小封装 IC SOT-23-5", "sot_sod", "SMD", 5, 0.95, 2.90, 1.60, "N", "sot23-5 sot-23-5 ldo me6211 运放 电源芯片", "低功耗 LDO / 逻辑门 / 单运放 SOT-23-5 封装", "LX_FP_Discrete:SOT-23-5", "builtin", {}},
             {"SOT-23-6", "SOT-23-6", "6 脚 DC-DC / 接口 IC SOT-23-6", "sot_sod", "SMD", 6, 0.95, 2.90, 1.60, "N", "sot23-6 sot-23-6 buck tps563201 dcdc 降压", "同步 Buck / USB ESD 阵列 SOT-23-6 封装", "LX_FP_Discrete:SOT-23-6", "builtin", {}},
             {"SOT-223-3", "SOT-223", "大电流 LDO 散热焊盘 SOT-223-3", "sot_sod", "SMD", 3, 2.30, 6.50, 3.50, "N", "sot223 sot-223 ams1117 ldo 线性稳压 散热", "带顶部大散热焊盘(连通2脚)的 1A LDO SOT-223 封装", "LX_FP_Discrete:SOT-223-3", "builtin", {}},
 
             // SOIC / MSOP / TSSOP / DFN (9)
-            {"SOIC-8", "SOIC-8", "标准窄体 8 脚 IC SOIC-8 (3.9×4.9 P1.27)", "soic_tssop", "SMD", 8, 1.27, 3.90, 4.90, "N", "soic8 sop8 soic-8 sop-8 1.27mm lm358 ch340n at24c02 w25q", "工业最通用 1.27mm 间距 8 脚 SOP-8 / SOIC-8", "LX_FP_IC_Dual:SOIC-8_3.9x4.9_P1.27", "builtin", {}},
+            {"SOIC-8", "SOIC-8", "标准窄体 8 脚 IC SOIC-8 (3.9×4.9 P1.27)", "soic_tssop", "SMD", 8, 1.27, 3.90, 4.90, "N", "soic8 sop8 soic-8 sop-8 1.27mm lm358 ch340n at24c02", "工业最通用 1.27mm 间距 8 脚 SOP-8 / SOIC-8", "LX_FP_IC_Dual:SOIC-8_3.9x4.9_P1.27", "builtin", {}},
+            {"SOIC-8W", "SOIC-8W", "Winbond 宽体 SOIC-8 208 mil", "soic_tssop", "SMD", 8, 1.27, 5.30, 5.30, "N", "W25Q32JVSSIQ C82344 208mil sop8", "Winbond AN0000009 208 mil SOP-8", "LX_FP_IC_Dual:SOIC-8W_5.3x5.3_P1.27_208mil", "builtin", {}},
+            {"ESOP-8-TP4056", "ESOP-8", "TP4056 ESOP-8 含接地散热焊盘", "soic_tssop", "SMD", 8, 1.27, 3.90, 4.90, "N", "TP4056-42-ESOP8 C16581 EP", "EP 2.4×3.3 mm 与 3 脚同接 GND", "LX_FP_IC_Dual:ESOP-8_3.9x4.9_P1.27_TP4056", "builtin", {}},
             {"SOIC-14", "SOIC-14", "标准窄体 14 脚 IC SOIC-14 (3.9×8.65 P1.27)", "soic_tssop", "SMD", 14, 1.27, 3.90, 8.65, "N", "soic14 sop14 soic-14 1.27mm 逻辑 四运放", "1.27mm 间距 14 脚四运放/逻辑门标准 SOP 封装", "LX_FP_IC_Dual:SOIC-14_3.9x8.65_P1.27", "builtin", {}},
             {"SOIC-16", "SOIC-16", "标准窄体 16 脚 IC SOIC-16 (3.9×9.9 P1.27)", "soic_tssop", "SMD", 16, 1.27, 3.90, 9.90, "N", "soic16 sop16 soic-16 1.27mm ch340g 74hc595", "1.27mm 间距 16 脚接口转换/驱动芯片封装", "LX_FP_IC_Dual:SOIC-16_3.9x9.9_P1.27", "builtin", {}},
             {"MSOP-8", "MSOP-8", "微型缩小型 8 脚 MSOP-8 (3×3 P0.65)", "soic_tssop", "SMD", 8, 0.65, 3.00, 3.00, "N", "msop8 msop-8 0.65mm 精密运放 电源", "0.65mm 间距紧凑型 8 脚 MSOP 封装", "LX_FP_IC_Dual:MSOP-8_3x3_P0.65", "builtin", {}},
@@ -348,34 +349,34 @@ const std::vector<FootprintRecord>& BuiltinFootprintCatalog()
             {"TestPoint_Pad_D1.5mm", "TP-D1.5", "圆形测试焊盘 TP Ø1.5mm", "crystal_sw", "SMD", 1, 0.00, 1.50, 1.50, "N", "testpoint tp pad 测试点 飞针 焊盘", "ICT 飞针测试与示波器表笔单圆焊盘", "LX_FP_Crystal_Sw:TP_D1.5_SMD", "builtin", {}},
 
             // Connectors / Modules / Mounting Holes (13)
-            {"USB_C_Receptacle_PowerOnly", "USB-C-16P", "USB Type-C 16P 贴片插座", "connector", "THT", 4, 2.54, 8.94, 7.30, "N", "usb type-c usb-c receptacle 接口 供电", "Type-C 16P 供电/USB2.0 接口插座封装", "LX_FP_Conn:USB_C_16P_SMD_H", "builtin", {}},
+            {"USB_C_Receptacle_PowerOnly", "USB-C-6P", "HRO TYPE-C-31-M-17 6P 供电插座", "connector", "SMD", 6, 0, 8.94, 6.80, "N", "usb type-c usb-c receptacle 接口 供电 C283540", "B12/B9/A5/B5/A9/A12 对应 2/1/3/4/1/2，四个 SH 金属化槽", "LX_FP_Conn:USB_C_6P_HRO_31_M_17", "builtin", {}},
             {"FPC_10P_P0.5_H", "FPC-10P-0.5", "FPC 卧式排线座 10P (0.5mm)", "connector", "SMD", 10, 0.50, 10.00, 5.20, "N", "fpc ffc 10p 0.5mm 排线座 屏幕 摄像头", "0.5mm 间距下接卧式 10P FPC 翻盖座", "LX_FP_Conn:FPC_10P_P0.5_H", "builtin", {}},
             {"CONN_XH_1x04_P2.50_V", "XH-4P-2.50", "XH2.54/2.50 4P 直插针座", "connector", "THT", 4, 2.50, 12.40, 5.75, "N", "jst xh 4p 2.50 2.54 线对板 电源 接口", "常用 4P XH 线对板防呆立式直插插座", "LX_FP_Conn:CONN_XH_1x04_P2.50_V", "builtin", {}},
             {"CONN_GH_1x04_P1.25_SMD", "GH-4P-1.25", "GH1.25 4P 卧贴带锁扣插座", "connector", "SMD", 4, 1.25, 7.25, 4.50, "N", "jst gh 1.25 4p smd 飞控 线对板", "高密度抗震 GH1.25 带锁扣 4P 贴片插座", "LX_FP_Conn:CONN_GH_1x04_P1.25_SMD", "builtin", {}},
             {"MOD_ESP32-S3-WROOM-1_18x25.5", "ESP32-S3-WROOM", "ESP32-S3-WROOM-1 无线模组 (18×25.5mm)", "connector", "SMD", 41, 1.27, 18.00, 25.50, "N", "esp32 esp32-s3 wroom wifi ble 无线模组", "乐鑫 ESP32-S3-WROOM-1 邮票孔无线模组封装", "LX_FP_User:MOD_ESP32-S3-WROOM-1_18x25.5", "builtin", {}},
-            {"PinHeader_1x02_P2.54mm_Vertical", "HDR-1x2-2.54", "直插单排排针 1×2P (2.54mm)", "connector", "THT", 2, 2.54, 2.54, 5.08, "N", "header 1x2 2pin 2.54mm 排针 跳线帽 电源口", "标准 2.54mm 间距 1×2 镀金通孔排针", "LX_FP_Conn:HDR_1x02_P2.54_V", "builtin", {}},
-            {"PinHeader_1x03_P2.54mm_Vertical", "HDR-1x3-2.54", "直插单排排针 1×3P (2.54mm)", "connector", "THT", 3, 2.54, 2.54, 7.62, "N", "header 1x3 3pin 2.54mm 排针 uart 舵机", "标准 2.54mm 间距 1×3 串口/舵机通孔排针", "LX_FP_Conn:HDR_1x03_P2.54_V", "builtin", {}},
-            {"PinHeader_1x04_P2.54mm_Vertical", "HDR-1x4-2.54", "直插单排排针 1×4P (2.54mm)", "connector", "THT", 4, 2.54, 2.54, 10.16, "N", "header 1x4 4pin 2.54mm swd i2c 调试排针", "标准 2.54mm 间距 1×4 SWD / I2C 调试排针", "LX_FP_Conn:HDR_1x04_P2.54_V", "builtin", {}},
-            {"PinHeader_1x06_P2.54mm_Vertical", "HDR-1x6-2.54", "直插单排排针 1×6P (2.54mm)", "connector", "THT", 6, 2.54, 2.54, 15.24, "N", "header 1x6 6pin 2.54mm spi isp 排针", "标准 2.54mm 间距 1×6 扩展/ISP 通孔排针", "LX_FP_Conn:HDR_1x06_P2.54_V", "builtin", {}},
-            {"PinHeader_1x08_P2.54mm_Vertical", "HDR-1x8-2.54", "直插单排排针 1×8P (2.54mm)", "connector", "THT", 8, 2.54, 2.54, 20.32, "N", "header 1x8 8pin 2.54mm gpio 扩展排针", "标准 2.54mm 间距 1×8 GPIO 扩展通孔排针", "LX_FP_Conn:HDR_1x08_P2.54_V", "builtin", {}},
             {"MountingHole_2.2mm", "MH-M2", "M2 非金属化安装孔 (Ø2.2mm)", "crystal_sw", "MECH", 0, 0.00, 2.20, 2.20, "N", "mounting hole m2 2.2mm 定位孔 螺丝孔", "M2 机箱定位螺丝孔 (exclude_from_bom)", "LX_FP_Crystal_Sw:MH_M2_D2.2_NPTH", "builtin", {}},
             {"MountingHole_2.7mm", "MH-M2.5", "M2.5 非金属化安装孔 (Ø2.7mm)", "crystal_sw", "MECH", 0, 0.00, 2.70, 2.70, "N", "mounting hole m2.5 2.7mm 定位孔 螺丝孔", "M2.5 标准板角固定安装孔 (exclude_from_bom)", "LX_FP_Crystal_Sw:MH_M2.5_D2.7_NPTH", "builtin", {}},
             {"MountingHole_3.2mm", "MH-M3", "M3 非金属化安装孔 (Ø3.2mm)", "crystal_sw", "MECH", 0, 0.00, 3.20, 3.20, "N", "mounting hole m3 3.2mm 定位孔 螺丝孔", "M3 工控机箱安装定位孔 (exclude_from_bom)", "LX_FP_Crystal_Sw:MH_M3_D3.2_NPTH", "builtin", {}},
         };
 
-        // Enrich standard footprints with v3 metadata & synthesize companion _HD high-density variants
-        static const std::set<std::string> kHdEnabledIds = {
-            "R_0201", "C_0201", "L_0201", "R_0402", "C_0402", "L_0402", "LED_0402",
-            "R_0603", "C_0603", "L_0603", "LED_0603",
-            "R_0805", "C_0805", "L_0805", "C_1206", "R_1206", "L_1206", "L_1210",
-            "L_PWR_2016", "L_PWR_2520", "L_PWR_3015",
-            "D_SOD123", "SOD-323", "SOT-23-3", "SOT-23-5", "SOT-23-6",
-            "SOIC-8", "SOIC-16", "MSOP-8", "DFN-8", "TSSOP-16", "TSSOP-20",
-            "QFN-16", "QFN-24", "QFN-32", "QFN-56", "LQFP-48", "LQFP-64", "LQFP-100",
-            "BGA-64", "BGA-81", "BGA-100", "BGA-144", "BGA-256"
-        };
+        for (const auto& row : stock::SingleHeaders())
+        {
+            const auto pins = std::to_string(row.pins);
+            std::string tags = "header pinheader 1x" + pins + " " + pins + "pin 2.54mm 排针";
+            switch (row.pins)
+            {
+            case 2: tags += " 跳线帽 电源口"; break;
+            case 3: tags += " uart 舵机"; break;
+            case 4: tags += " swd i2c 调试排针"; break;
+            case 6: tags += " spi isp"; break;
+            case 8: tags += " gpio 扩展排针"; break;
+            }
+            fps.push_back({row.templateId, "HDR-1x" + pins + "-2.54", "直插单排排针 1×" + pins + "P (2.54mm)",
+                           "connector", "THT", row.pins, row.pitch, row.pitch, row.pitch * row.pins, "N", tags,
+                           "标准 2.54mm 间距 1×" + pins + " 通孔排针", row.fpid, "builtin", {}});
+        }
 
-        std::vector<FootprintRecord> hdCopies;
+        // One canonical land pattern per part. Historical IDs live only in the migration map.
         for (auto& fp : fps)
         {
             fp.density_tier      = "N";
@@ -384,7 +385,6 @@ const std::vector<FootprintRecord>& BuiltinFootprintCatalog()
             if (fp.body_z_mm <= 0.0)
             {
                 if (fp.footprint_id == "CB_Elec_4x5.8") fp.body_z_mm = 5.80;
-                else if (fp.footprint_id == "C_0603") fp.body_z_mm = stock::ceramic0603;
                 else if (fp.footprint_id == "USB_C_Receptacle_PowerOnly") fp.body_z_mm = stock::usbShell;
                 else if (fp.footprint_id.starts_with("PinHeader_1x")) fp.body_z_mm = stock::postTop;
                 else if (fp.footprint_id == "CB_Elec_4x5.4" || fp.footprint_id == "CP_Elec_4x5.4" || fp.footprint_id == "CP_Elec_5x5.4" || fp.footprint_id == "CP_Elec_6.3x5.4") fp.body_z_mm = 5.40;
@@ -398,7 +398,7 @@ const std::vector<FootprintRecord>& BuiltinFootprintCatalog()
                 else if (fp.footprint_id == "L_PWR_2520") fp.body_z_mm = 1.20;
                 else if (fp.footprint_id == "L_PWR_3015") fp.body_z_mm = 1.50;
                 else if (fp.footprint_id == "L_PWR_5040") fp.body_z_mm = 4.00;
-                else if (fp.package_family == "chip") fp.body_z_mm = (fp.body_w_mm <= 0.7) ? 0.30 : ((fp.body_w_mm <= 1.1) ? 0.45 : ((fp.body_w_mm <= 2.1) ? 0.65 : 1.20));
+                else if (fp.package_family == "chip") fp.body_z_mm = stock::ChipHeight(fp.footprint_id, fp.body_w_mm);
                 else if (fp.package_family == "power_ind") fp.body_z_mm = (fp.body_w_mm <= 4.5) ? 2.0 : ((fp.body_w_mm <= 7.0) ? 3.0 : 4.0);
                 else if (fp.package_family == "qfn_qfp") fp.body_z_mm = (fp.footprint_id.find("QFN") != std::string::npos) ? 0.85 : 1.40;
                 else if (fp.package_family == "soic_tssop") fp.body_z_mm = 1.35;
@@ -412,22 +412,7 @@ const std::vector<FootprintRecord>& BuiltinFootprintCatalog()
             gh.body_h_mm  = fp.body_h_mm;
             gh.has_ep     = (fp.kicad_fpid.find("_EP") != std::string::npos);
             fp.geom_fingerprint = ComputeFootprintGeometryFingerprint(gh);
-
-            if (kHdEnabledIds.count(fp.footprint_id) != 0)
-            {
-                FootprintRecord hd = fp;
-                hd.footprint_id      = fp.footprint_id + "_HD";
-                hd.display_name      = fp.display_name + " [高密 HD]";
-                hd.ipc_density       = "L";
-                hd.density_tier      = "HD";
-                hd.base_footprint_id = fp.footprint_id;
-                hd.kicad_fpid        = ApplyFootprintDensitySuffix(fp.kicad_fpid, "HD");
-                hd.keywords         += " hd high-density compact 高密度 小焊盘 紧凑";
-                hd.description       = "高密度小焊盘紧凑版 (IPC-L · 0.10mm 细丝印 · 0.10mm Courtyard · BOM 与标准版自动合并)";
-                hdCopies.push_back(std::move(hd));
-            }
         }
-        fps.insert(fps.end(), std::make_move_iterator(hdCopies.begin()), std::make_move_iterator(hdCopies.end()));
         return fps;
     }();
     return kFootprints;
@@ -458,7 +443,7 @@ const std::vector<PartRecord>& BuiltinPartsCatalog()
             {"LED_0603_RED", "discrete", "贴片红光 LED 指示灯 KT-0603R (0603)", "LX_SYM_Discrete:LED", "LED_Red", "LED_0603", "0603", "KT-0603R", "KENTO(天电)", "C2286", "Basic", "LED 红光 645nm Vf=2.0V 20mA", "https://datasheet.lcsc.com/datasheet/pdf/011ec3e8cb1e825f6961d29bc4db4c7a.pdf?productCode=C2286", "led red 0603 指示灯 发光二极管 红色", false, false},
             {"LED_0603_GRN", "discrete", "贴片翠绿光 LED 指示灯 (0603)", "LX_SYM_Discrete:LED", "LED_Green", "LED_0603", "0603", "19-217/GHC-YR1S2/3T", "EVERLIGHT(亿光)", "C72043", "Basic", "LED 翠绿光 518nm Vf=3.3V 20mA", "", "led green 0603 指示灯 发光二极管 绿色", false, false},
             {"LED_0603_BLU", "discrete", "贴片蓝光 LED 指示灯 (0603)", "LX_SYM_Discrete:LED", "LED_Blue", "LED_0603", "0603", "19-217/BHC-ZL1M2RY/3T", "EVERLIGHT(亿光)", "C72041", "Basic", "LED 蓝光 468nm Vf=3.0V 20mA", "https://en.everlight.com/wp-content/plugins/ItemRelationship/product_files/pdf/19-217-BHC-ZL1M2RY-3T.pdf", "led blue 0603 指示灯 发光二极管 蓝色", false, false},
-            {"TVS_SOD323_PESD5V", "discrete", "5V 单向 ESD 防护管 PESD5V0S1BA (SOD-323)", "LX_SYM_Discrete:D_TVS", "PESD5V0S1BA", "SOD-323", "SOD-323", "PESD5V0S1BA,115", "Nexperia(安世)", "C19224", "Extended", "TVS Vrwm=5V ±30kV IEC ESD SOD-323", "https://datasheet.lcsc.com/datasheet/pdf/dd1aa251f61f8aba7aba621165608b08.pdf?productCode=C19224", "pesd5v0 esd tvs 5v sod323 nexperia 静电防护", false, false},
+            {"TVS_SOD323_PESD5V", "discrete", "5V 双向 ESD 防护管 PESD5V0S1BA (SOD-323)", "LX_SYM_Discrete:D_TVS", "PESD5V0S1BA", "SOD-323", "SOD-323", "PESD5V0S1BA,115", "Nexperia(安世)", "C19224", "Extended", "TVS Vrwm=5V ±30kV IEC ESD SOD-323", "https://datasheet.lcsc.com/datasheet/pdf/dd1aa251f61f8aba7aba621165608b08.pdf?productCode=C19224", "pesd5v0 esd tvs 5v sod323 nexperia 静电防护", false, false},
             {"TVS_SMA_SMAJ5V", "discrete", "5V 400W 浪涌 TVS SMAJ5.0A (SMA)", "LX_SYM_Discrete:D_TVS", "SMAJ5.0A", "D_SMA", "SMA", "SMAJ5.0A/TR13", "Brightking(君耀)", "C78401", "Extended", "TVS Vrwm=5V 400W 电源浪涌 DO-214AC(SMA)", "https://www.lcsc.com/datasheet/lcsc_datasheet_2304140030_Brightking-SMAJ5-0A-TR13_C78401.pdf", "smaj5.0a tvs 浪涌 sma 电源保护", false, false},
             {"MOS_AO3400A", "discrete", "N-MOS 场效应管 AO3400A (SOT-23-3)", "LX_SYM_Discrete:Q_NMOS_GSD", "AO3400A", "SOT-23-3", "SOT-23-3", "AO3400A", "AOS(万代)", "C20917", "Basic", "NMOS Vds=30V Id=5.7A Rds=26mΩ 低侧开关", "https://datasheet.lcsc.com/datasheet/pdf/130876b936da464599428c58fd8de8f6.pdf?productCode=C20917", "ao3400 ao3400a nmos mosfet sot23 场效应管", false, false},
             {"MOS_AO3401A", "discrete", "P-MOS 防反接开关管 AO3401A (SOT-23-3)", "LX_SYM_Discrete:Q_PMOS_GSD", "AO3401A", "SOT-23-3", "SOT-23-3", "AO3401A", "AOS(万代)", "C15127", "Basic", "PMOS Vds=30V Id=4A Rds=44mΩ 电源防反接", "https://datasheet.lcsc.com/datasheet/pdf/fee353dd1e9e0bc90b295f14f381aa4c.pdf?productCode=C15127", "ao3401 ao3401a pmos mosfet sot23 防反接", false, false},
@@ -477,7 +462,7 @@ const std::vector<PartRecord>& BuiltinPartsCatalog()
             {"PWR_TPS563201", "power_ic", "3A 同步降压 DC-DC TPS563201 (SOT-23-6)", "LX_SYM_PowerIC:TPS563201", "TPS563201", "SOT-23-6", "SOT-23-6", "TPS563201DDCR", "TI(德州仪器)", "C116592", "Extended", "Buck Vin=4.5~17V Vout=0.76~7V Iout=3A 效率95% 580kHz 纹波15mV", "https://datasheet.lcsc.com/datasheet/pdf/011482f3226d434d8b6476947a806782.pdf?productCode=C116592", "tps563201 buck dcdc ti sot23-6 降压 效率 纹波", false, false},
             {"PWR_SY8089A", "power_ic", "2A 高效同步降压 SY8089A (SOT-23-5)", "LX_SYM_PowerIC:SY8089A", "SY8089AAAC", "SOT-23-5", "SOT-23-5", "SY8089AAAC", "Silergy(矽力杰)", "C78988", "Extended", "Buck Vin=2.7~5.5V Vout=0.6~5V Iout=2A 效率96% 1.5MHz 纹波12mV", "https://www.lcsc.com/datasheet/lcsc_datasheet_2108261630_Silergy-Corp-SY8089AAAC_C78988.pdf", "sy8089 dcdc buck 5v 3.3v sot23-5 效率", false, false},
             {"PWR_TPS54331", "power_ic", "3A 28V 宽压降压 DC-DC TPS54331 (SOIC-8)", "LX_SYM_PowerIC:TPS54331", "TPS54331DR", "SOIC-8", "SOIC-8", "TPS54331DR", "TI(德州仪器)", "C9865", "Extended", "Buck Vin=3.5~28V Vout=0.8~25V Iout=3A 效率92% 570kHz 纹波25mV", "https://datasheet.lcsc.com/datasheet/pdf/8d9c0f65066342df9bd716f634e3a907.pdf?productCode=C9865", "tps54331 buck dcdc 24v 12v 3a soic8 降压 ti", false, false},
-            {"PWR_TP4056", "power_ic", "1A 单节锂电池线性充电 TP4056 (SOIC-8)", "LX_SYM_PowerIC:TP4056", "TP4056", "SOIC-8", "SOIC-8", "TP4056-42-ESOP8", "TOP POWER ASIC(拓微)", "C16581", "Basic", "Charger Vin=4.0~8.0V Vout=4.2V Iout=1A 锂电恒流恒压", "https://datasheet.lcsc.com/datasheet/pdf/d328ee101cbb1f3719611cd61db479c2.pdf?productCode=C16581", "tp4056 charger battery 锂电 充电 soic8", false, false},
+            {"PWR_TP4056", "power_ic", "1A 单节锂电池线性充电 TP4056 (ESOP-8)", "LX_SYM_PowerIC:TP4056", "TP4056", "ESOP-8-TP4056", "ESOP-8", "TP4056-42-ESOP8", "TOP POWER ASIC(拓微)", "C16581", "Basic", "Charger Vin=4.0~8.0V Vout=4.2V Iout=1A 锂电恒流恒压", "https://datasheet.lcsc.com/datasheet/pdf/d328ee101cbb1f3719611cd61db479c2.pdf?productCode=C16581", "tp4056 charger battery 锂电 充电 esop8", false, false},
             {"PWR_LM2596_5V", "power_ic", "3A 40V 宽压降压稳压器 LM2596S-5.0 (TO-263-5)", "LX_SYM_PowerIC:LM2596S", "LM2596S-5.0", "TO-263-5", "TO-263-5", "LM2596S-5.0/NOPB", "TI(德州仪器)", "C116713", "Extended", "Buck Vin=7~40V Vout=5V Iout=3A 效率80% 150kHz 纹波50mV", "https://datasheet.lcsc.com/datasheet/pdf/4512fc9e6e1549e3ac5e04e7e5fe7e1d.pdf?productCode=C116713", "lm2596 5v buck 降压 电源 40v to263", false, false},
 
             // 6. MCUs / MPUs / SoCs (6 — 100% live-verified with exact 1:1 pinout symbols!)
@@ -494,13 +479,13 @@ const std::vector<PartRecord>& BuiltinPartsCatalog()
             {"IC_CH340N", "analog_logic", "免晶振 USB 转串口 CH340N (SOIC-8)", "LX_SYM_Analog_Logic:CH340N", "CH340N", "SOIC-8", "SOIC-8", "CH340N", "WCH(沁恒)", "C2977777", "Basic", "内置时钟 USB 2.0 全速转 UART 2Mbps 3.3V/5V", "https://datasheet.lcsc.com/datasheet/pdf/a3b2ca2c7638da2635df3f5b1d90bcc0.pdf?productCode=C2977777", "ch340 ch340n usb uart wch soic8 串口", false, false},
             {"IC_CP2102N", "analog_logic", "高性能 USB 转串口 CP2102N (QFN-24)", "LX_SYM_Analog_Logic:CP2102N_QFN24", "CP2102N", "QFN-24", "QFN-24", "CP2102N-A02-GQFN24", "Silicon Labs", "C1550551", "Extended", "免晶振 USB 转 UART 3Mbps -40~85°C", "https://datasheet.lcsc.com/datasheet/pdf/11ab89ca3026e9cb7cc85ffe9557abff.pdf?productCode=C1550551", "cp2102 cp2102n usb uart qfn24 串口", false, false},
             {"IC_AT24C02", "memory", "2Kbit I2C EEPROM AT24C02C (SOIC-8)", "LX_SYM_Analog_Logic:AT24C02", "AT24C02C", "SOIC-8", "SOIC-8", "AT24C02C-SSHM-T", "Microchip", "C6203", "Extended", "EEPROM 256×8bit I2C 1.7~5.5V 1MHz", "https://www.lcsc.com/datasheet/lcsc_datasheet_2304140030_Microchip-Tech-AT24C02C-SSHM-T_C6203.pdf", "at24c02 24c02 eeprom i2c 存储 memory soic8", false, false},
-            {"IC_W25Q32", "memory", "32Mbit SPI Flash W25Q32JVSSIQ (SOIC-8)", "LX_SYM_Analog_Logic:W25Q32", "W25Q32JVSSIQ", "SOIC-8", "SOIC-8", "W25Q32JVSSIQ", "Winbond(华邦)", "C82344", "Extended", "NOR Flash 4MB SPI/QSPI 133MHz 2.7~3.6V", "https://datasheet.lcsc.com/datasheet/pdf/db5e59c6ef1e440d90f12b9374568187.pdf?productCode=C82344", "w25q32 flash spi 存储 memory soic8", false, false},
+            {"IC_W25Q32", "memory", "32Mbit SPI Flash W25Q32JVSSIQ (SOIC-8W 208 mil)", "LX_SYM_Analog_Logic:W25Q32", "W25Q32JVSSIQ", "SOIC-8W", "SOIC-8W", "W25Q32JVSSIQ", "Winbond(华邦)", "C82344", "Extended", "NOR Flash 4MB SPI/QSPI 133MHz 2.7~3.6V", "https://datasheet.lcsc.com/datasheet/pdf/db5e59c6ef1e440d90f12b9374568187.pdf?productCode=C82344", "w25q32 flash spi 存储 memory soic8w 208mil", false, false},
             {"IC_TCA9548A", "analog_logic", "8 通道 I2C 多路复用器 TCA9548APWR (TSSOP-24)", "LX_SYM_Analog_Logic:TCA9548A", "TCA9548A", "TSSOP-24", "TSSOP-24", "TCA9548APWR", "TI(德州仪器)", "C130026", "Extended", "8 通道 I2C 开关与电平转换 1.65~5.5V 400kHz", "https://datasheet.lcsc.com/datasheet/pdf/68a049abc9494c6fbfd18a87f5c7f6c1.pdf?productCode=C130026", "tca9548 pca9548 i2c mux tssop24", false, false},
 
             // 8. Crystals, Switches, Connectors & Test Points (10 — 100% live-verified & 1:1 pin-matched!)
             {"XTAL_3225_8M", "crystal_clock", "无源贴片晶振 8MHz (SMD-3225-4P)", "LX_SYM_Conn_Mech:Crystal_4Pin", "8MHz", "Crystal_SMD_3225_4Pin", "SMD-3225-4P", "XL2EL89CSI-111YLC-8M", "YXC(扬兴)", "C5444548", "Extended", "8MHz ±10ppm 20pF SMD3225-4P -40~85°C", "https://datasheet.lcsc.com/datasheet/pdf/a84bd8d530dd46e4b0f6d0ee59d8a89c.pdf?productCode=C5444548", "8mhz crystal xtal 3225 4p 晶振 mcu", false, false},
             {"XTAL_3225_12M", "crystal_clock", "无源贴片晶振 12MHz (SMD-3225-4P)", "LX_SYM_Conn_Mech:Crystal_4Pin", "12MHz", "Crystal_SMD_3225_4Pin", "SMD-3225-4P", "X322512MSB4SI", "YXC(扬兴)", "C9002", "Basic", "12MHz ±10ppm 20pF SMD3225-4P USB 时钟 -40~85°C", "https://datasheet.lcsc.com/datasheet/pdf/a84bd8d530dd46e4b0f6d0ee59d8a89c.pdf?productCode=C9002", "12mhz crystal xtal 3225 4p 晶振 usb", false, false},
-            {"CONN_USBC_PWR", "connector_mech", "USB Type-C 供电插座 6P 贴片", "LX_SYM_Conn_Mech:USB_C_Power", "TYPE-C-6P", "USB_C_Receptacle_PowerOnly", "USB-C-6P", "TYPE-C-31-M-17", "SHOULDER(韩荣)", "C283540", "Extended", "6P 纯供电 Type-C 座 5V~20V 3A 含4加固屏蔽脚", "https://www.lcsc.com/datasheet/lcsc_datasheet_2108131830_Korean-Hroparts-Elec-TYPE-C-31-M-17_C283540.pdf", "usb-c type-c 6p connector usb 接口 供电", false, false},
+            {"CONN_USBC_PWR", "connector_mech", "USB Type-C 供电插座 6P 贴片", "LX_SYM_Conn_Mech:USB_C_Power", "TYPE-C-6P", "USB_C_Receptacle_PowerOnly", "USB-C-6P", "TYPE-C-31-M-17", "HRO(韩荣)", "C283540", "Extended", "6P 纯供电 Type-C 座 5V~20V 3A 含4加固屏蔽脚", "https://datasheet.lcsc.com/datasheet/pdf/26d9c5bff410f020782d77a1fd4062b2.pdf?productCode=C283540", "usb-c type-c 6p connector usb 接口 供电", false, false},
             {"CONN_HDR_1X2", "connector_mech", "单排直插排针 1×2P (2.54mm)", "LX_SYM_Conn_Mech:Conn_01x02", "Conn_01x02", "PinHeader_1x02_P2.54mm_Vertical", "HDR-1x2-2.54", "PZ254V-11-02P", "XFCN(兴飞)", "C492401", "Extended", "2.54mm 间距镀金 1×2P 3A 直插公排针", "https://www.lcsc.com/datasheet/lcsc_datasheet_2409302300_XFCN-PZ254V-11-02P_C492401.pdf", "hdr 1x2 pinheader 2.54mm 排针 接口", false, false},
             {"CONN_HDR_1X3", "connector_mech", "单排直插排针 1×3P (2.54mm)", "LX_SYM_Conn_Mech:Conn_01x03", "Conn_01x03", "PinHeader_1x03_P2.54mm_Vertical", "HDR-1x3-2.54", "2.54-1*3P", "BOOMELE(博穆)", "C49257", "Extended", "2.54mm 间距镀金 1×3P 3A 直插公排针", "https://datasheet.lcsc.com/datasheet/pdf/d52c83a07830c4e9e9a614accc55f5cd.pdf?productCode=C49257", "hdr 1x3 pinheader 2.54mm 排针 uart", false, false},
             {"CONN_HDR_1X4", "connector_mech", "单排调试排针 1×4P (2.54mm SWD/I2C)", "LX_SYM_Conn_Mech:Conn_01x04", "Conn_01x04", "PinHeader_1x04_P2.54mm_Vertical", "HDR-1x4-2.54", "PZ254V-11-04P", "XFCN(兴飞)", "C492403", "Extended", "2.54mm 1×4P 3A 直插排针 (SWD/UART/I2C)", "https://www.lcsc.com/datasheet/lcsc_datasheet_2304140030_XFCN-PZ254V-11-04P_C492403.pdf", "hdr 1x4 swd i2c uart pinheader 2.54mm 排针", false, false},
@@ -1711,7 +1696,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
     };
 
     const std::string expectedCatalogStamp =
-        "v7_cat2_s" + std::to_string(BuiltinSymbolCatalog().size()) +
+        "v8_cat6_s" + std::to_string(BuiltinSymbolCatalog().size()) +
         "_f" + std::to_string(m_builtinFootprints.size()) +
         "_p" + std::to_string(BuiltinPartsCatalog().size()) +
         "_d" + std::to_string(m_deletedBuiltins.size());
@@ -1825,7 +1810,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                 }
             }
         }
-        if (TrimAscii(up.footprint_id).empty() && ToLowerAscii(up.verify_status) == "verified")
+        if (TrimAscii(up.footprint_id).empty() && up.is_user_custom)
         {
             up.verify_status = "error";
             if (up.verified_note.empty()) up.verified_note = "未绑定 PCB 封装";
@@ -1875,7 +1860,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                     rec.revision         = std::max(1, sqlite3_column_int(st, 14));
                     rec.updated_at_epoch = sqlite3_column_int64(st, 15);
                     rec.verify_status    = readTextCol(st, 16);
-                    if (rec.verify_status.empty()) rec.verify_status = "verified";
+                    if (rec.verify_status != "error") rec.verify_status = "unverified";
                     rec.verified_note    = readTextCol(st, 17);
                     if (rec.source_kind != "builtin" &&
                         (rec.category.empty() || rec.category == "user" || rec.unit_count > 64))
@@ -1935,7 +1920,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                     rec.geom_fingerprint  = readTextCol(st, 22);
                     rec.aliases_json      = readTextCol(st, 23);
                     rec.verify_status     = readTextCol(st, 24);
-                    if (rec.verify_status.empty()) rec.verify_status = "verified";
+                    if (rec.verify_status != "error") rec.verify_status = "unverified";
                     rec.verified_note     = readTextCol(st, 25);
                     if (!rec.footprint_id.empty()) loadedFps.push_back(std::move(rec));
                 }
@@ -1996,7 +1981,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                     rec.spec_tag             = readTextCol(st, 36);
                     rec.height_mm            = sqlite3_column_double(st, 37);
                     rec.verify_status        = readTextCol(st, 38);
-                    if (rec.verify_status.empty()) rec.verify_status = "verified";
+                    if (rec.verify_status != "error") rec.verify_status = "unverified";
                     rec.verified_note        = readTextCol(st, 39);
                     rec.vin_range            = readTextCol(st, 40);
                     rec.vout_range           = readTextCol(st, 41);
@@ -2058,7 +2043,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                 rec.revision         = std::max(1, sqlite3_column_int(st, 14));
                 rec.updated_at_epoch = sqlite3_column_int64(st, 15);
                 rec.verify_status    = readTextCol(st, 16);
-                if (rec.verify_status.empty()) rec.verify_status = "unverified";
+                if (rec.verify_status != "error") rec.verify_status = "unverified";
                 rec.verified_note    = readTextCol(st, 17);
                 // Auto-heal legacy rows that were dumped into "user" or had bogus unit_count > 64 (e.g. FB_0402 -> 402)!
                 if (rec.category.empty() || rec.category == "user")
@@ -2135,7 +2120,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                     rec.spec_tag             = readTextCol(st, 36);
                     rec.height_mm            = sqlite3_column_double(st, 37);
                     rec.verify_status        = readTextCol(st, 38);
-                    if (rec.verify_status.empty()) rec.verify_status = "unverified";
+                    if (rec.verify_status != "error") rec.verify_status = "unverified";
                     rec.verified_note        = readTextCol(st, 39);
                     rec.vin_range            = readTextCol(st, 40);
                     rec.vout_range           = readTextCol(st, 41);
@@ -2208,7 +2193,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
                 rec.geom_fingerprint  = readTextCol(st, 22);
                 rec.aliases_json      = readTextCol(st, 23);
                 rec.verify_status     = readTextCol(st, 24);
-                if (rec.verify_status.empty()) rec.verify_status = "unverified";
+                if (rec.verify_status != "error") rec.verify_status = "unverified";
                 rec.verified_note     = readTextCol(st, 25);
                 userFootprints.push_back(std::move(rec));
             }
@@ -2304,7 +2289,7 @@ void PartsDatabase::seedBuiltinsIntoMemoryAndDb()
         }
         PopulatePartIndexedParameters(up);
         // Honest verification invariant: a part with NO bound footprint can NEVER be "verified"!
-        if (TrimAscii(up.footprint_id).empty() && ToLowerAscii(up.verify_status) == "verified")
+        if (TrimAscii(up.footprint_id).empty() && up.is_user_custom)
         {
             up.verify_status = "error";
             if (up.verified_note.empty()) up.verified_note = "未绑定 PCB 封装";

@@ -43,6 +43,19 @@ void LIXTEEN_PARTS_DB_DIALOG::SetPartFilter(const std::string& aCategory,
     m_partSourceMode    = aBasicOnly ? 1 : 0;
     m_partFavOnly       = false;
     m_partQuery         = aQuery;
+    m_partVerifyFilter.clear();
+    m_partSymbolReuseFilter.clear();
+    m_partFootprintReuseFilter.clear();
+    m_partMinVoltageV   = 0.0;
+    m_partMinCurrentA   = 0.0;
+    m_partMaxDcrMohm    = 0.0;
+    m_partMinEffPct     = 0.0;
+    m_partMaxTolPct     = 0.0;
+    m_partMaxRippleMv   = 0.0;
+    m_partMaxHeightMm   = 0.0;
+    m_partMinTempC      = 0;
+    m_partSpecTag.clear();
+    m_partInStockOnly   = false;
     m_partPackageFilter.clear();
     m_partValueFilter.clear();
     m_partVinFilter.clear();
@@ -353,35 +366,7 @@ void LIXTEEN_PARTS_DB_DIALOG::rebuildDynamicCategoryFilters()
         m_partResetBtn->SetMinHeightDip(22);
         m_partResetBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             PostToUiIfAlive(m_uiAlive, this, [](LIXTEEN_PARTS_DB_DIALOG* self) {
-                self->m_pendingSearchMask &= ~2u;
-                if (self->m_pendingSearchMask == 0) self->m_searchDebounceTimer.Stop();
-                self->m_partQuery.clear();
-                self->m_partCategory.clear();
-                self->m_partPackageFilter.clear();
-                self->m_partValueFilter.clear();
-                self->m_partVinFilter.clear();
-                self->m_partVoutFilter.clear();
-                self->m_partVerifyFilter.clear();
-                self->m_partSymbolReuseFilter.clear();
-                self->m_partFootprintReuseFilter.clear();
-                self->m_partSourceMode    = 0;
-                self->m_partBasicOnly     = false;
-                self->m_partFavOnly       = false;
-                self->m_partMinVoltageV   = 0.0;
-                self->m_partMinCurrentA   = 0.0;
-                self->m_partMaxDcrMohm    = 0.0;
-                self->m_partMinEffPct     = 0.0;
-                self->m_partMaxTolPct     = 0.0;
-                self->m_partMaxRippleMv   = 0.0;
-                self->m_partMaxHeightMm   = 0.0;
-                self->m_partMinTempC      = 0;
-                self->m_partSpecTag.clear();
-                self->m_partExtraFacets.clear();
-                self->m_partInStockOnly   = false;
-                if (self->m_partSearchCtrl) self->m_partSearchCtrl->ChangeValue(wxEmptyString);
-                self->rebuildCategoryTree();
-                self->rebuildDynamicCategoryFilters();
-                self->rebuildPartList();
+                self->SetPartFilter({},false,{});
             });
         });
         m_dynFilterSizer->Add(m_partResetBtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT | wxBOTTOM, FromDIP(4));
@@ -671,9 +656,12 @@ void LIXTEEN_PARTS_DB_DIALOG::updatePartInspector(bool aFillEditor)
     if (sel < 0 || static_cast<std::size_t>(sel) >= m_filteredParts.size())
     {
         m_selectedPartId.clear();
+        if (m_mode == Mode::FootprintPicker && m_activeTab == 1 && m_primaryCloseBtn)
+            m_primaryCloseBtn->Disable();
         if (m_partInspTitle) m_partInspTitle->SetLabel(Wx("未命中器件"));
         if (m_partVerifyBadge) m_partVerifyBadge->SetBadge(Wx("未选择"), MacBadgeTone::Neutral, false);
-        if (m_partMarketLbl) m_partMarketLbl->SetLabel(wxEmptyString);
+        if (m_partVerifyBadge) m_partVerifyBadge->UnsetToolTip();
+        if (m_partMarketLbl) { m_partMarketLbl->SetLabel(wxEmptyString); m_partMarketLbl->UnsetToolTip(); }
         if (m_partAvlListSizer) SafeClearSizer(m_partAvlListSizer);
         if (m_partAvlTitle) m_partAvlTitle->SetLabel(wxEmptyString);
         if (m_partSymUnitBar) m_partSymUnitBar->Hide();
@@ -685,18 +673,26 @@ void LIXTEEN_PARTS_DB_DIALOG::updatePartInspector(bool aFillEditor)
         }
         if (m_partPreview) { m_partPreview->SetData(nullptr, library::FootprintPreviewGeometry{}); m_partPreview->SetPartContext(nullptr); }
         if (m_partSymPreview) m_partSymPreview->SetPartSymbol(nullptr, 1);
+        if (auto* current=m_partInspCard->FindWindow("DeviceSymbolTitle")) current->SetLabel(wxEmptyString);
+        updateDraftButton({});
+        for (auto key : {"ChangeDeviceFootprint","ChangeDeviceModel"})
+            if (auto* b=m_partInspCard->FindWindow(key)) b->Disable();
+        if (auto* restore=m_partInspCard->FindWindow("RestoreDeviceSymbol")) restore->Hide();
+        if (auto* change=m_partInspCard->FindWindow("SelectDeviceSymbol")) change->Disable();
         if (m_partSpecPanel) m_partSpecPanel->SetPart(nullptr, nullptr);
         return;
     }
 
     const auto& p    = m_filteredParts[static_cast<std::size_t>(sel)];
     m_selectedPartId = p.part_id;
+    if (m_mode == Mode::FootprintPicker && m_activeTab == 1 && m_primaryCloseBtn)
+        m_primaryCloseBtn->Enable(!p.footprint_id.empty());
     auto&       db   = m_host->GetPartsDatabase();
     const auto* fp   = db.FindFootprint(p.footprint_id);
     const auto  geom = db.GetFootprintPreview(p.footprint_id);
     if (m_partPreview)
     {
-        m_partPreview->SetPartContext(&p);
+        m_partPreview->SetPartContext(&p,&db);
         m_partPreview->SetData(fp, geom);
     }
 
@@ -755,11 +751,34 @@ void LIXTEEN_PARTS_DB_DIALOG::updatePartInspector(bool aFillEditor)
     if (m_partPlaceAllBtn) m_partPlaceAllBtn->Show(m_partSymbolMaxUnits > 1);
     if (m_partRepartBtn) m_partRepartBtn->Show((fp && fp->pin_count >= 8) || m_partSymbolMaxUnits > 1);
 
+    const auto priorSymbol=m_host->GetPartsDatabase().OriginalSymbol(p.part_id);
+    updateDraftButton(p.part_id);
+    const auto prefs=db.ResourcesFor(p);
+    for (auto key : {"ChangeDeviceFootprint","ChangeDeviceModel"})
+        if (auto* b=m_partInspCard->FindWindow(key))
+        {
+            b->Enable(fp!=nullptr);
+            const bool model=std::string_view(key)=="ChangeDeviceModel";
+            const bool personal=model?!prefs.modelHash.empty():(prefs.active() && prefs.originalFootprint!=p.footprint_id);
+            b->SetLabel(Wx(model?(personal?"个人 3D":"替换 3D"):(personal?"个人封装":"替换封装")));
+            b->SetToolTip(Wx((model ? prefs.modelName : p.footprint_id)+" · 只影响当前型号，可替换或恢复"));
+        }
+    if (auto* current=m_partInspCard->FindWindow("DeviceSymbolTitle"))
+    {
+        current->SetLabel(Wx(StripLibPrefix(p.symbol_lib_id)));
+        current->SetToolTip(Wx(std::string(priorSymbol.empty()?"符号  ":"个人符号  ")+p.symbol_lib_id));
+    }
+    if (auto* restore=m_partInspCard->FindWindow("RestoreDeviceSymbol")) restore->Show(!priorSymbol.empty());
+    if (auto* change=m_partInspCard->FindWindow("SelectDeviceSymbol")) change->Enable(!p.footprint_id.empty());
     if (m_partSpecPanel) m_partSpecPanel->SetPart(&p, fp);
     if (m_partInspTitle) m_partInspTitle->SetLabel(Wx(FormatCleanPartDisplayName(p)));
     const std::string effVerify = p.footprint_id.empty() ? "error" : p.verify_status;
     if (m_partVerifyBadge)
+    {
         m_partVerifyBadge->SetBadge(Wx(VerifyStatusLabel(effVerify)), VerifyBadgeTone(effVerify), true);
+        m_partVerifyBadge->SetToolTip(Wx(effVerify == "verified" ? "已完成 L4 首件签核" :
+            effVerify == "error" ? "器件绑定异常，点击核查查看详情" : "尚未完成 L4 首件签核，点击核查查看进度"));
+    }
     if (m_partFavBtn)
     {
         m_partFavBtn->SetLabel(Wx(p.is_favorite ? "★ 已收藏" : "☆ 收藏"));
@@ -769,16 +788,18 @@ void LIXTEEN_PARTS_DB_DIALOG::updatePartInspector(bool aFillEditor)
     if (m_partMarketLbl)
     {
         char mbuf[192]{};
-        const char* srcTag = (p.market_updated_at > 0) ? "  ·  已联网刷新" : "  ·  离线快照参考";
         if (p.lcsc_price_cny > 0.0 && p.lcsc_stock >= 0)
-            std::snprintf(mbuf, sizeof(mbuf), "库存: %d  |  单价: ¥%.4f%s", p.lcsc_stock, p.lcsc_price_cny, srcTag);
+            std::snprintf(mbuf, sizeof(mbuf), "库存: %d  |  单价: ¥%.4f", p.lcsc_stock, p.lcsc_price_cny);
         else if (p.lcsc_stock >= 0)
-            std::snprintf(mbuf, sizeof(mbuf), "库存: %d  |  单价: -%s", p.lcsc_stock, srcTag);
+            std::snprintf(mbuf, sizeof(mbuf), "库存: %d  |  单价: -", p.lcsc_stock);
         else if (p.lcsc_price_cny > 0.0)
-            std::snprintf(mbuf, sizeof(mbuf), "单价: ¥%.4f  |  库存: -%s", p.lcsc_price_cny, srcTag);
+            std::snprintf(mbuf, sizeof(mbuf), "单价: ¥%.4f  |  库存: -", p.lcsc_price_cny);
         else
-            std::snprintf(mbuf, sizeof(mbuf), "库存: -  |  单价: -%s", srcTag);
+            std::snprintf(mbuf, sizeof(mbuf), "库存: -  |  单价: -");
         m_partMarketLbl->SetLabel(Wx(mbuf));
+        m_partMarketLbl->SetToolTip(Wx(mbuf) + "\n" + (p.market_updated_at > 0
+            ? Wx("上次联网查询 ") + wxDateTime(static_cast<time_t>(p.market_updated_at)).Format("%Y-%m-%d %H:%M")
+            : Wx("本地参考数据，点击“实时刷新”查询立创库存和价格")));
     }
 
     rebuildPartAvlCard(p);
@@ -867,10 +888,16 @@ void LIXTEEN_PARTS_DB_DIALOG::refreshMarketQuoteForSelectedPart()
                     self->setStatusMessage(Wx("刷新失败: " + err), true);
                     return;
                 }
-                self->m_host->GetPartsDatabase().UpdatePartMarketInfo(
-                    partId, stock, price, tiers, dsUrl, imgUrl);
+                auto& db = self->m_host->GetPartsDatabase();
+                const auto* current = db.FindPart(partId);
+                if (!current || TrimAscii(current->lcsc_part) != lcscCode ||
+                    (stock < 0 && price <= 0) || !db.UpdatePartMarketInfo(partId, stock, price, tiers, dsUrl, imgUrl))
+                {
+                    self->setStatusMessage(Wx("未更新行情，请检查物料编码或稍后重试"), true);
+                    return;
+                }
                 self->rebuildPartList();
-                self->setStatusMessage(Wx("已更新 " + lcscCode + " 库存与单价"));
+                self->setStatusMessage(Wx("已更新 " + lcscCode + " 的可用行情"));
             });
     });
 }
@@ -1288,7 +1315,10 @@ void LIXTEEN_PARTS_DB_DIALOG::openFootprintRowContextMenu(const std::string& aFp
         LixteenMenuEntry e;
         e.label  = Wx("删除封装");
         e.tint   = MacSemanticTint::Red;
-        e.action = [this]() { deleteSelectedGlobalFootprint(); };
+        e.enabled = m_mode == Mode::Studio;
+        e.action = [this, aFpId]() {
+            if (aFpId == m_selectedFpId) deleteSelectedGlobalFootprint();
+        };
         items.push_back(std::move(e));
     }
     ShowLixteenPopupMenu(aAnchor, items, aLocalPos);
@@ -1482,7 +1512,7 @@ void LIXTEEN_PARTS_DB_DIALOG::applySelectedPartToSchematicSelection()
             updates.push_back({
                 {"uuid", c.value("uuid", "")},
                 {"ref", c.value("ref", "")},
-                {"value", p->value},
+                {"value", library::PlacementValue(*p)},
                 {"footprint", resolvedFp.empty() ? p->footprint_id : resolvedFp},
                 {"lcsc_part", p->lcsc_part},
                 {"mpn", p->mpn},
@@ -1532,7 +1562,7 @@ void LIXTEEN_PARTS_DB_DIALOG::placeSelectedPartOnPcbCanvas()
     }
     const auto* fp = m_host->GetPartsDatabase().FindFootprint(p->footprint_id);
     const std::string fpid = (fp && !fp->kicad_fpid.empty()) ? fp->kicad_fpid : p->footprint_id;
-    if (m_host->PlaceGlobalFootprintInPcb(fpid, p->value, p->part_id, p->lcsc_part, p->mpn, p->manufacturer))
+    if (m_host->PlaceGlobalFootprintInPcb(fpid, library::PlacementValue(*p), p->part_id, p->lcsc_part, p->mpn, p->manufacturer))
     {
         setStatusMessage(Wx("已在 PCB 发起交互放置: " + fpid));
         if (m_mode == Mode::Studio && IsShown())

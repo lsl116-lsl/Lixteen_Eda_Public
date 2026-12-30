@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 namespace lixteen::library
 {
@@ -26,6 +27,19 @@ struct LcscSearchItem
     double      unit_price_cny = 0.0;
     std::string datasheet_url;
     std::string image_url;
+};
+
+// Only a response from the official detail endpoint may skip a drawing check.
+// Search results, imported JSON and market snapshots cannot construct a receipt.
+class LcscVerification
+{
+public:
+    static LcscVerification Lookup(std::string_view code);
+    const LcscSearchItem& item() const { return m_item; }
+    static bool Matches(const PartRecord& local, const LcscSearchItem& remote);
+private:
+    explicit LcscVerification(LcscSearchItem item) : m_item(std::move(item)) {}
+    LcscSearchItem m_item;
 };
 
 /// Result of fetching and normalizing an LCSC / EasyEDA component (Symbol + Footprint + 3D + Market Data).
@@ -71,10 +85,10 @@ struct LcscFetchedComponent
     std::string kicad_sym_entry;       ///< Single (symbol "...") S-expr block
     std::string kicad_mod_text;        ///< Sanitized 0.10mm fine-silkscreen .kicad_mod
     std::string model_3d_wrl_text;     ///< Converted colored VRML 2.0 3D model (exact 1:1 mm -> 0.1in)
-    std::string model_3d_step_text;    ///< Official CAD STEP AP214 3D model (preferred when available)
+    std::string model_3d_step_text;    ///< Supplier STEP or dimensioned assembly reconstruction
     std::string model_3d_uuid;
     bool        has_real_3d_model = false;
-    double      model_height_mm   = 0.0; ///< Auto-extracted seated height Z_max - Z_min (mm)
+    double      model_height_mm   = 0.0; ///< Height above the board surface in mm for calibrated models
     double      model_offset_x_mm = 0.0;
     double      model_offset_y_mm = 0.0;
     double      model_offset_z_mm = 0.0;
@@ -99,10 +113,10 @@ struct LcscImportOptions
     std::string jlcsearch_api_base = "https://jlcsearch.tscircuit.com";
     bool        download_3d                   = true;
     bool        download_photo                = true;
-    bool        preserve_original_lcsc_symbol = true;  ///< True: 1:1 convert EasyEDA official symbol for ICs/connectors/modules (passives still reuse clean built-in symbols)
+    bool        preserve_original_lcsc_symbol = true;  ///< Preserve original graphics except matched dual headers, which use a paired layout
     bool        topology_arrange_symbol       = true;  ///< Fallback only when preserve_original_lcsc_symbol=false or raw symbol graphics absent
     bool        reuse_existing_footprint      = true;  ///< Reuse matching standard footprint if already in DB
-    bool        reuse_only_standard_small_fp  = true;  ///< True: only reuse standard small chip passives (0201~1206/CP); ICs/connectors/special parts use 1:1 EasyEDA original footprint
+    bool        reuse_only_standard_small_fp  = true;  ///< Only small passives allow catalogue substitution. Exact duplicate imports may share one file.
     bool        overwrite_existing_part       = true;
     std::string override_fp_name;                  ///< Optional user-tweaked canonical footprint name
     std::string override_sym_name;                 ///< Optional user-tweaked canonical symbol name

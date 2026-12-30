@@ -24,6 +24,9 @@
  */
 
 #include "board_adapter.h"
+#include "imported_model_sources.h"
+#include <footprint_library_adapter.h>
+#include <project_pcb.h>
 
 #include <wx/log.h>
 
@@ -283,7 +286,156 @@ bool BOARD_ADAPTER::Is3dLayerEnabled( PCB_LAYER_ID aLayer,
 }
 
 
-bool BOARD_ADAPTER::IsFootprintShown( const FOOTPRINT* aFootprint ) const
+// Compare in the library coordinate frame, never by footprint name alone.
+static bool sameImportedPads( const FOOTPRINT& placed, const FOOTPRINT& lib )
+{
+    if( placed.Pads().empty() || placed.Pads().size() != lib.Pads().size()
+        || placed.GetFPID().GetLibItemName() != lib.GetFPID().GetLibItemName() )
+        return false;
+
+    std::map<wxString, const PAD*> pins;
+
+    for( const PAD* p : lib.Pads() )
+    {
+        if( p->GetNumber().empty() || !pins.emplace( p->GetNumber(), p ).second )
+            return false;
+    }
+
+    constexpr int tolerance = 1000; // 1 um for AD coordinate rounding
+
+    for( const PAD* p : placed.Pads() )
+    {
+        auto it = pins.find( p->GetNumber() );
+
+        if( it == pins.end() )
+            return false;
+
+        const PAD* q = it->second;
+        pins.erase( it );
+        VECTOR2D pos( p->GetFPRelativePosition() );
+        double angle = p->GetFPRelativeOrientation().AsDegrees();
+
+        if( placed.IsFlipped() )
+        {
+            pos.y = -pos.y;
+            angle = -angle;
+        }
+
+        auto layer = placed.IsFlipped() ? B_Cu : F_Cu;
+        auto shape = p->GetShape( layer );
+
+        if( p->GetAttribute() != PAD_ATTRIB::SMD || q->GetAttribute() != PAD_ATTRIB::SMD
+            || !p->IsOnLayer( layer ) || !q->IsOnLayer( F_Cu )
+            || ( shape != PAD_SHAPE::RECTANGLE && shape != PAD_SHAPE::OVAL && shape != PAD_SHAPE::CIRCLE )
+            || shape != q->GetShape( F_Cu )
+            || ( pos - VECTOR2D( q->GetFPRelativePosition() ) ).EuclideanNorm() > tolerance )
+            return false;
+
+        VECTOR2I size = p->GetSize( layer );
+        double delta = std::abs( std::remainder( angle - q->GetFPRelativeOrientation().AsDegrees(), 180.0 ) );
+
+        if( std::abs( delta - 90.0 ) < 0.001 )
+            std::swap( size.x, size.y );
+        else if( delta > 0.001 && shape != PAD_SHAPE::CIRCLE )
+            return false;
+
+        if( ( VECTOR2D( size ) - VECTOR2D( q->GetSize( F_Cu ) ) ).EuclideanNorm() > tolerance )
+            return false;
+    }
+
+    return true;
+}
+
+
+void IMPORTED_MODEL_SOURCES::Reload( const BOARD* aBoard )
+{
+    m_bodies.clear();
+    m_mounts.clear();
+
+    if( !aBoard || aBoard->IsFootprintHolder() || !aBoard->GetProject() )
+        return;
+
+    auto* libs = PROJECT_PCB::FootprintLibAdapter( aBoard->GetProject() );
+
+    if( !libs )
+        return;
+
+    std::map<wxString, std::shared_ptr<FOOTPRINT>> candidates;
+
+    for( const FOOTPRINT* fp : aBoard->Footprints() )
+    {
+        if( fp->GetAttributes() & ( FP_SMD | FP_THROUGH_HOLE ) )
+            continue;
+
+        const LIB_ID& id = fp->GetFPID();
+
+        try
+        {
+            auto row = libs->GetRow( id.GetLibNickname(), LIBRARY_TABLE_SCOPE::PROJECT );
+
+            if( !row || ( *row )->Disabled() )
+                continue;
+
+            bool altium = ( *row )->Type() == wxS( "Altium Designer" );
+
+            if( !altium && !( *row )->GetOptionsMap().contains( "kicad_import_cache" ) )
+                continue;
+
+            int mount = fp->GetLikelyAttribute();
+
+            if( mount )
+                m_mounts.emplace( fp, mount );
+
+            // Only recover native bodies omitted by the legacy importer.
+            // Restrict lookups to a registered PcbLib in the project directory.
+            if( !altium || mount != FP_SMD || !fp->Models().empty() )
+                continue;
+
+            wxString leaf;
+
+            if( !( *row )->URI().StartsWith( wxS( "${KIPRJMOD}/" ), &leaf )
+                || leaf.find_first_of( wxS( "/\\:" ) ) != wxString::npos
+                || !leaf.Lower().EndsWith( wxS( ".pcblib" ) ) )
+                continue;
+
+            auto [it, inserted] = candidates.try_emplace( id.Format() );
+
+            if( inserted )
+                it->second.reset( libs->LoadFootprint( id, false ) );
+
+            const auto& lib = it->second;
+
+            if( lib && lib->Models().size() == 1
+                && lib->Models().front().m_Filename.StartsWith( wxS( "kicad-embed://AD_Extrusion_" ) )
+                && sameImportedPads( *fp, *lib ) )
+            {
+                m_bodies.emplace( fp, lib );
+                wxLogTrace( "KICAD_EMBED", "3D preview from Altium PcbLib: %s", fp->GetReference() );
+            }
+        }
+        catch( const IO_ERROR& e )
+        {
+            wxLogTrace( "KICAD_EMBED", "3D library lookup failed: %s", e.What() );
+        }
+    }
+}
+
+
+const FOOTPRINT* IMPORTED_MODEL_SOURCES::Source( const FOOTPRINT* aPlaced ) const
+{
+    auto it = m_bodies.find( aPlaced );
+    return it == m_bodies.end() || !aPlaced->Models().empty() ? aPlaced : it->second.get();
+}
+
+
+int IMPORTED_MODEL_SOURCES::InferredMount( const FOOTPRINT* aPlaced ) const
+{
+    auto it = m_mounts.find( aPlaced );
+    return it == m_mounts.end() ? 0 : it->second;
+}
+
+
+bool BOARD_ADAPTER::IsFootprintShown( const FOOTPRINT* aFootprint, int aInferredMount ) const
 {
     if( m_IsPreviewer )     // In panel Preview, footprints are always shown, of course
         return true;
@@ -296,7 +448,10 @@ bool BOARD_ADAPTER::IsFootprintShown( const FOOTPRINT* aFootprint ) const
     const wxScopedCharBuffer fpValUtf8 = aFootprint->GetValue().ToUTF8();
     const bool     valueMarkedNc = ( fpValUtf8 && lixteen::pcb::IsComponentValueMarkedNc( fpValUtf8.data() ) );
     const bool     dnp = aFootprint->GetDNPForVariant( variantName ) || valueMarkedNc;
-    const auto     attributes = static_cast<FOOTPRINT_ATTR_T>( aFootprint->GetAttributes() );
+    int attributes = aFootprint->GetAttributes();
+
+    if( !( attributes & ( FP_SMD | FP_THROUGH_HOLE ) ) )
+        attributes |= aInferredMount;
 
     if( excludedFromPos )
     {

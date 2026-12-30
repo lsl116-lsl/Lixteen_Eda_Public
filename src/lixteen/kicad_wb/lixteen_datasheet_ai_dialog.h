@@ -66,7 +66,7 @@ private:
     int                               m_previewTab     = 0;  // 0=Symbol, 1=Footprint, 2=JSON/DFM
     int                               m_activeUnit     = 1;
     bool                              m_previewHdMode  = false;
-    bool                              m_genHdCompanion = true;
+    bool                              m_genHdCompanion = false;
     bool                              m_gen3dModels    = true;
     bool                              m_reuseExisting  = true;
 

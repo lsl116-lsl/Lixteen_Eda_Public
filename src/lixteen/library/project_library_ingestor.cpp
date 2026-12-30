@@ -1,9 +1,16 @@
+#include "project_model_reference.h"
 #include "lixteen/library/project_library_ingestor.h"
 #include "lixteen/library/library_quality_auditor.h"
 #include "lixteen/util/fs.h"
+#include "lixteen/cloud/cloud_sync.h"
 #include "lixteen/util/sexpr.h"
 #include "lixteen/util/str.h"
 
+#ifdef LIXTEEN_USE_KICAD_JSON_COMMON
+#include <json_common.h>
+#else
+#include <nlohmann/json.hpp>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -31,6 +38,67 @@ std::string ReadAllText(const std::filesystem::path& p)
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs.is_open()) return {};
     return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+// Ignore only library names and layout whitespace. A near match must stay
+// separate when any pin, layer, drill, mask, paste, outline or 3D pose differs.
+std::string ImportBodyKey(std::string_view source)
+{
+    std::vector<std::string> tokens;
+    int depth=0;
+    for (size_t i=0; i<source.size();)
+    {
+        if (std::isspace(static_cast<unsigned char>(source[i]))) { ++i; continue; }
+        if (i && !depth && !tokens.empty()) return {};
+        const size_t start=i;
+        const char c=source[i++];
+        if (c=='(') ++depth;
+        else if (c==')') { if (--depth<0) return {}; }
+        else if (c=='"')
+        {
+            bool end=false;
+            while (i<source.size())
+            {
+                if (source[i]=='\\' && i+1<source.size()) i+=2;
+                else if (source[i++]=='"') { end=true; break; }
+            }
+            if (!end) return {};
+        }
+        else while (i<source.size() && !std::isspace(static_cast<unsigned char>(source[i])) &&
+                    source[i]!='(' && source[i]!=')' && source[i]!='"') ++i;
+        tokens.emplace_back(source.substr(start,i-start));
+    }
+    if (depth || tokens.size()<5 || tokens[0]!="(" || tokens[1]!="footprint" ||
+        !tokens[2].starts_with('"')) return {};
+    const auto name=tokens[2];
+    tokens[2]="\"\"";
+    std::string key;
+    for (size_t i=0;i<tokens.size();++i)
+    {
+        if (i>=3 && tokens[i-3]=="(" && tokens[i-2]=="property" &&
+            tokens[i-1]=="\"Value\"" && tokens[i]==name) tokens[i]="\"\"";
+        key+=std::to_string(tokens[i].size())+":"+tokens[i];
+    }
+    const auto hash=lixteen::cloud::ComputeSha256Hex(key);
+    return hash.size()==64 ? hash : std::string{};
+}
+
+bool SameModelFiles(const std::filesystem::path& left,const std::filesystem::path& right,
+                    const std::string& mod)
+{
+    if (left.empty() || right.empty())
+        return left.empty() && right.empty() && mod.find("(model")==std::string::npos;
+    const auto a=ReadAllText(left);
+    if (a.empty() || a!=ReadAllText(right)) return false;
+    auto x=left, y=right;
+    x.replace_extension(".wrl");
+    y.replace_extension(".wrl");
+    std::error_code ec;
+    const bool hasX=std::filesystem::exists(x,ec);
+    if (ec || hasX!=std::filesystem::exists(y,ec) || ec) return false;
+    if (!hasX) return true;
+    const auto wrl=ReadAllText(x);
+    return !wrl.empty() && wrl==ReadAllText(y);
 }
 
 bool WriteAllText(const std::filesystem::path& p, std::string_view content, std::string* out_err)
@@ -836,13 +904,19 @@ std::filesystem::path FindMatching3dModelFile(const std::filesystem::path& proje
         for (const char* ext : {".step", ".stp", ".wrl"})
         {
             const auto p = d / (stem + ext);
-            if (std::filesystem::exists(p, ec)) return p;
+            if (std::filesystem::is_regular_file(p, ec) && lixteen::util::IsPathWithinDir(
+                    std::filesystem::weakly_canonical(p), std::filesystem::weakly_canonical(projectDir))) return p;
         }
     }
     return {};
 }
 
 }  // namespace
+
+std::string BoardInstanceForCandidate(std::string_view instance,std::string_view name)
+{
+    return ConvertBoardFootprintInstanceToLibraryMod(instance,name);
+}
 
 ProjectIngestPlan ScanProjectForLibraryIngest(
     const std::filesystem::path& project_dir,
@@ -857,10 +931,14 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
     std::set<std::string> seenSymLow;
     std::map<std::string, std::string> rawToStdFpMap;
 
+    // Build once per import, never on every search. Reuse the concrete target
+    // in the project mapping, not its approval status.
+    std::map<std::string,std::vector<FootprintRecord>> identities;
+    bool indexed=false;
     auto addFootprintCandidate = [&](const std::string& rawName,
                                      const std::string& rawModText,
                                      const std::string& sourceFile,
-                                     const std::filesystem::path& source3d,
+                                     const std::filesystem::path& owner,
                                      bool fromPcbInstance)
     {
         if (rawName.empty() || rawModText.empty()) return;
@@ -873,6 +951,10 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
             fromPcbInstance ? ConvertBoardFootprintInstanceToLibraryMod(rawModText, exactCleanName)
                             : rawModText;
 
+        auto resolved = ResolveProjectModel(project_dir, owner, cleanModSrc);
+        auto& source3d = resolved.file;
+        if (!fromPcbInstance && source3d.empty() && resolved.diagnostic.empty())
+            source3d = FindMatching3dModelFile(project_dir, owner);
         const auto probe = SanitizeKicadModAndAuditDfm(cleanModSrc);
         if (!probe.ok || probe.pad_count <= 0) return;
 
@@ -907,7 +989,8 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
         sopts.enforce_fine_silkscreen   = false;
         sopts.ensure_courtyard          = true;
         sopts.ensure_pin1_marker        = false;
-        sopts.bind_3d_model_if_provided = !source3d.empty();
+        const bool retarget = !resolved.file.empty() && cleanModSrc.find("(model ") != std::string::npos;
+        sopts.bind_3d_model_if_provided = !source3d.empty() && !retarget;
 
         const std::string modelExt = source3d.empty() ? ".step" : Lower(PathToUtf8(source3d.extension()));
         const std::string m3dUri = source3d.empty()
@@ -922,7 +1005,8 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
         item.standardized_name  = targetFpName;
         item.target_lib_nick    = kLxFpUser;
         item.raw_mod_text       = rawModText;
-        item.sanitized_mod_text = cleanRes.sanitized_mod_text;
+        item.sanitized_mod_text = retarget ? RetargetProjectModel(cleanRes.sanitized_mod_text, m3dUri)
+                                           : cleanRes.sanitized_mod_text;
         item.geom_fingerprint   = geomFp;
         item.source_3d_path     = source3d;
         item.pin_count          = cleanRes.pad_count;
@@ -975,6 +1059,33 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
             }
         }
 
+        const auto identity=ImportBodyKey(cleanModSrc);
+        if (!existing && !identity.empty())
+        {
+            if (!indexed)
+            {
+                FootprintFilterQuery scope;
+                scope.density_tier="ALL";
+                scope.global_only=true;
+                for (const auto& rec:db.QueryFootprints(scope))
+                {
+                    if (rec.disk_mod_path.empty() || rec.verify_status=="error") continue;
+                    const auto key=ImportBodyKey(ReadAllText(rec.disk_mod_path));
+                    if (!key.empty()) identities[key].push_back(rec);
+                }
+                indexed=true;
+            }
+            const auto matches=identities.find(identity);
+            if (matches!=identities.end())
+            {
+                for (const auto& match:matches->second)
+                {
+                    if (!SameModelFiles(source3d,match.model_3d_path,cleanModSrc)) continue;
+                    if (existing) { existing=nullptr; break; } // Ambiguous target, no automatic mapping.
+                    existing=&match;
+                }
+            }
+        }
         if (existing)
         {
             item.suggested_standard_target_id =
@@ -1001,28 +1112,33 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
         else
         {
             item.existing_db_id = existing->footprint_id;
-            const bool geomDiff = (existing->pin_count != item.pin_count) ||
-                                  (std::abs(existing->body_w_mm - item.body_w_mm) > 0.08) ||
-                                  (std::abs(existing->body_h_mm - item.body_h_mm) > 0.08) ||
-                                  (item.pitch_mm > 0.05 && existing->pitch_mm > 0.05 &&
-                                   std::abs(existing->pitch_mm - item.pitch_mm) > 0.02) ||
-                                  (!source3d.empty() && existing->model_3d_path.empty());
+            const bool geomDiff = identity.empty() || existing->disk_mod_path.empty() ||
+                existing->verify_status=="error" || item.lrc_error_count>0 ||
+                identity!=ImportBodyKey(ReadAllText(existing->disk_mod_path)) ||
+                !SameModelFiles(source3d,existing->model_3d_path,cleanModSrc);
             if (geomDiff)
             {
                 item.status       = IngestItemStatus::ExistsWithDiff;
                 item.selected     = false;
-                item.diff_summary = "库中已有 (" + existing->footprint_id + ") · 焊盘/尺寸有差异，勾选可原样覆盖";
+                item.diff_summary = "库中已有 (" + existing->footprint_id + ") · 内容有差异或证据不足，需复核";
                 ++plan.existing_count;
             }
             else
             {
                 item.status       = IngestItemStatus::IdenticalInLibrary;
                 item.selected     = false;
-                item.diff_summary = "库中已有完全一致封装 (" + existing->footprint_id + ")";
+                item.diff_summary = "内容一致，复用封装并单独审核器件 (" + existing->footprint_id + ")";
                 ++plan.identical_count;
             }
         }
 
+        if (!resolved.diagnostic.empty())
+        {
+            item.selected = false;
+            item.diff_summary = resolved.diagnostic;
+            ++item.lrc_error_count;
+            item.lrc_summary = resolved.diagnostic;
+        }
         rawToStdFpMap[keyLow] = (item.status == IngestItemStatus::IdenticalInLibrary && existing)
                                     ? (existing->kicad_fpid.empty() ? existing->footprint_id : existing->kicad_fpid)
                                     : (std::string(kLxFpUser) + ":" + targetFpName);
@@ -1043,8 +1159,7 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
             {
                 const std::string rawName = PathToUtf8(it->path().stem());
                 const std::string txt     = ReadAllText(it->path());
-                const auto m3d            = FindMatching3dModelFile(project_dir, it->path());
-                addFootprintCandidate(rawName, txt, PathToUtf8(it->path().filename()), m3d, /*fromPcbInstance=*/false);
+                    addFootprintCandidate(rawName, txt, PathToUtf8(it->path().filename()), it->path(), /*fromPcbInstance=*/false);
             }
         }
     }
@@ -1110,7 +1225,7 @@ ProjectIngestPlan ScanProjectForLibraryIngest(
     for (const auto& [k, cand] : bestPcbFps)
     {
         (void)k;
-        addFootprintCandidate(cand.rawName, cand.sliceText, cand.sourceFile, {}, /*fromPcbInstance=*/true);
+        addFootprintCandidate(cand.rawName, cand.sliceText, cand.sourceFile, project_dir / lixteen::util::PathFromUtf8(cand.sourceFile), /*fromPcbInstance=*/true);
     }
 
     // 3. Scan all .kicad_sym libraries & embedded lib_symbols in .kicad_sch
@@ -1412,6 +1527,21 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
 
     for (const auto& item : plan.items)
     {
+        if (!item.selected || item.kind != IngestItemKind::Footprint) continue;
+        if (item.source_3d_path.empty() && item.raw_mod_text.find("(model ") != std::string::npos)
+        {
+            sum.error = "无法解析工程模型，请在自定义入库中补选文件 " + item.original_name;
+            return sum;
+        }
+        if (!item.source_3d_path.empty() && !std::filesystem::is_regular_file(item.source_3d_path, ec))
+        {
+            sum.error = "工程模型已移动，请重新扫描 " + item.original_name;
+            return sum;
+        }
+    }
+
+    for (const auto& item : plan.items)
+    {
         if (!item.selected)
         {
             ++sum.skipped_count;
@@ -1420,6 +1550,39 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
 
         if (item.kind == IngestItemKind::Footprint)
         {
+            if (item.status==IngestItemStatus::IdenticalInLibrary && !item.replace_standard_target)
+            {
+                // Explicitly selecting a duplicate must never replace the canonical file.
+                const auto target=db.FindExactFootprint(item.existing_db_id);
+                const auto key=ImportBodyKey(item.raw_mod_text);
+                if (!target || key.empty() || target->disk_mod_path.empty() ||
+                    key!=ImportBodyKey(ReadAllText(target->disk_mod_path)) ||
+                    !SameModelFiles(item.source_3d_path,target->model_3d_path,item.raw_mod_text))
+                {
+                    sum.error="封装内容或目标已变更，请重新扫描后复核";
+                    return sum;
+                }
+                if (target->source_kind!="builtin" && item.original_name!=StripLibPrefix(target->kicad_fpid))
+                {
+                    auto rec=*target;
+                    auto names=rec.aliases_json.empty() ? nlohmann::json::array() :
+                               nlohmann::json::parse(rec.aliases_json,nullptr,false);
+                    if (!names.is_array())
+                    {
+                        sum.error="目标封装的别名记录不可读，未覆盖原数据";
+                        return sum;
+                    }
+                    if (std::find(names.begin(),names.end(),item.original_name)==names.end())
+                    {
+                        names.push_back(item.original_name);
+                        rec.aliases_json=names.dump();
+                        if (!db.UpsertCustomFootprint(rec,&sum.error)) return sum;
+                    }
+                }
+                rawFpLowToGlobal[Lower(StripLibPrefix(item.original_name))]=target->kicad_fpid;
+                ++sum.skipped_count;
+                continue;
+            }
             if (item.replace_standard_target && !Trim(item.replace_target_id).empty())
             {
                 const auto val = ValidateStandardLibraryReplacement(item, item.replace_target_id, db);
@@ -1477,7 +1640,7 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
                             dst3d = cand3d;
                             std::filesystem::copy_file(item.source_3d_path, dst3d,
                                                        std::filesystem::copy_options::overwrite_existing, ec);
-                            if (!ec)
+                            if (ec) { sum.error = "复制工程模型失败 " + ec.message(); return sum; }
                             {
                                 ++sum.models_3d_copied;
                                 m3dUri = "${KICAD10_3DMODEL_DIR}/" + targetShapesDirName + "/" + targetBaseStem + ext;
@@ -1499,10 +1662,13 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
                 sopts.enforce_fine_silkscreen   = false;
                 sopts.ensure_courtyard          = true;
                 sopts.ensure_pin1_marker        = false;
-                sopts.bind_3d_model_if_provided = !m3dUri.empty();
+                const bool retarget = !m3dUri.empty() && item.sanitized_mod_text.find("(model ") != std::string::npos;
+                sopts.bind_3d_model_if_provided = !m3dUri.empty() && !retarget;
                 const auto finalMod = SanitizeKicadModAndAuditDfm(
                     item.sanitized_mod_text, targetFpStem, m3dUri, sopts);
-                const std::string& modTextToWrite = finalMod.ok ? finalMod.sanitized_mod_text : item.sanitized_mod_text;
+                if (!finalMod.ok) { sum.error = "无法保真写入封装与模型"; return sum; }
+                const auto modTextToWrite = retarget ? RetargetProjectModel(finalMod.sanitized_mod_text, m3dUri)
+                                                     : finalMod.sanitized_mod_text;
                 if (!WriteAllText(targetModPath, modTextToWrite, &sum.error)) return sum;
 
                 FootprintRecord rec   = existingTgt;
@@ -1516,7 +1682,7 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
                 rec.geom_fingerprint  = item.geom_fingerprint;
                 rec.disk_mod_path     = targetModPath;
                 rec.model_3d_path     = dst3d;
-                rec.verify_status     = (item.lrc_error_count > 0) ? "error" : "verified";
+                rec.verify_status     = (item.lrc_error_count > 0) ? "error" : "unverified";
                 rec.verified_note     = "已由工程封装 " + item.original_name + " 原位替换";
                 if (!item.source_3d_path.empty() && !dst3d.empty())
                 {
@@ -1540,7 +1706,6 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
                 sum.error = "封装写入路径越界: " + fpName;
                 return sum;
             }
-            if (!WriteAllText(modPath, item.sanitized_mod_text, &sum.error)) return sum;
 
             std::filesystem::path dst3d;
             if (!item.source_3d_path.empty() && std::filesystem::exists(item.source_3d_path, ec))
@@ -1554,11 +1719,18 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
                         dst3d = cand3d;
                         std::filesystem::copy_file(item.source_3d_path, dst3d,
                                                    std::filesystem::copy_options::overwrite_existing, ec);
-                        if (!ec) ++sum.models_3d_copied;
+                        if (ec) { sum.error = "复制工程模型失败 " + ec.message(); return sum; }
+                        ++sum.models_3d_copied;
                     }
                 }
             }
 
+            if (!item.source_3d_path.empty() && dst3d.empty())
+            {
+                sum.error = "无法保存模型 " + item.original_name;
+                return sum;
+            }
+            if (!WriteAllText(modPath, item.sanitized_mod_text, &sum.error)) return sum;
             // Protect builtin standard footprints: never let a normal project-imported footprint overwrite
             // a builtin LX_FP_* entry's ID/path unless explicit replace_standard_target was selected!
             const FootprintRecord* existingFp =
@@ -1662,7 +1834,7 @@ ProjectIngestCommitSummary CommitProjectLibraryIngest(
                 symRec.unit_count     = (std::max)(1, unitCnt);
                 symRec.source_kind    = "user";
                 symRec.disk_sym_lib_path = targetSymPath;
-                symRec.verify_status  = (item.lrc_error_count > 0) ? "error" : "verified";
+                symRec.verify_status  = (item.lrc_error_count > 0) ? "error" : "unverified";
                 symRec.verified_note  = "已由工程符号 " + item.original_name + " 原位替换";
                 if (!db.UpsertGlobalSymbol(symRec, &sum.error)) return sum;
 

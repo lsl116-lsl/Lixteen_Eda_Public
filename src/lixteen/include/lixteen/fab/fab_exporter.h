@@ -45,6 +45,8 @@ struct FabComponentInput
     std::string datasheet_url;
     std::string purchase_url;
     bool exclude_from_board = false;
+    std::string part_id, symbol_id, assembly_revision, binding_id;
+    bool binding_mismatch = false;
 };
 
 struct FabBomGroupRow
@@ -61,6 +63,8 @@ struct FabBomGroupRow
     int                      lcsc_stock     = -1;
     std::string              datasheet_url;
     std::string              purchase_url;
+    std::string              assembly_revision;
+    bool                     dnp = false;
     bool                     merged_density_variants = false; ///< true when HD and non-HD footprints merged into one row
 };
 
@@ -75,6 +79,8 @@ std::vector<FabBomGroupRow> BuildNormalizedBomRows(
     const std::vector<FabComponentInput>& comps,
     FabVendorProfile profile,
     bool exclude_dnp = true);
+
+std::vector<FabBomGroupRow> BuildAssemblyBomRows(std::vector<FabComponentInput> comps);
 
 struct FabSkuMismatchWarning
 {

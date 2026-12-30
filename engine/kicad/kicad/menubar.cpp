@@ -804,7 +804,7 @@ void populateMenuBarColumns( const std::function<void( ACTION_MENU* )>& aAddLang
                          wxString::FromUTF8( "批量匹配器件封装" ),
                          ID_LIXTEEN_ASSIGN_FOOTPRINTS,
                          BITMAPS::module );
-        designMenu->Add( scMenuLabel( "器件选型库...", "lixteen.open_parts_db", true ),
+        designMenu->Add( scMenuLabel( "器件库...", "lixteen.open_parts_db", true ),
                          wxString::FromUTF8( "检索元器件并生成 BOM" ),
                          ID_LIXTEEN_PARTS_DB_CENTER,
                          BITMAPS::module );
@@ -943,7 +943,7 @@ void populateMenuBarColumns( const std::function<void( ACTION_MENU* )>& aAddLang
                          ID_LIXTEEN_OPEN_BOARD_SETUP,
                          BITMAPS::pcbnew );
         designMenu->AppendSeparator();
-        designMenu->Add( scMenuLabel( "器件选型库...", "lixteen.open_parts_db", true ),
+        designMenu->Add( scMenuLabel( "器件库...", "lixteen.open_parts_db", true ),
                          wxString::FromUTF8( "管理封装、物料与 BOM" ),
                          ID_LIXTEEN_PARTS_DB_CENTER,
                          BITMAPS::module );

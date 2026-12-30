@@ -1643,6 +1643,8 @@ void RENDER_3D_OPENGL::load3dModels( REPORTER* aStatusReporter )
 
     S3D_CACHE* cacheMgr = m_boardAdapter.Get3dCacheManager();
 
+    m_importedModels.Reload( m_boardAdapter.GetBoard() );
+
     // Go for all footprints
     for( const FOOTPRINT* footprint : m_boardAdapter.GetBoard()->Footprints() )
     {
@@ -1667,7 +1669,9 @@ void RENDER_3D_OPENGL::load3dModels( REPORTER* aStatusReporter )
             }
         }
 
-        for( const FP_3DMODEL& fp_model : footprint->Models() )
+        const FOOTPRINT* source = m_importedModels.Source( footprint );
+
+        for( const FP_3DMODEL& fp_model : source->Models() )
         {
             if( fp_model.m_Show && !fp_model.m_Filename.empty() )
             {
@@ -1686,7 +1690,7 @@ void RENDER_3D_OPENGL::load3dModels( REPORTER* aStatusReporter )
                 {
                     // It is not present, try get it from cache
                     std::vector<const EMBEDDED_FILES*> embeddedFilesStack;
-                    embeddedFilesStack.push_back( footprint->GetEmbeddedFiles() );
+                    embeddedFilesStack.push_back( source->GetEmbeddedFiles() );
                     embeddedFilesStack.push_back( m_boardAdapter.GetBoard()->GetEmbeddedFiles() );
 
                     const S3DMODEL* modelPtr = cacheMgr->GetModel( fp_model.m_Filename, footprintBasePath,
