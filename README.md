@@ -2,17 +2,17 @@
 
 ViaLeap (formerly Lixteen EDA) is a native Windows x64 electronic design automation suite based on **KiCad 10.0.6** and built with C++20.
 
-- **Version**: `1.1.4`
+- **Version**: `1.1.5`
 - **License**: GNU General Public License v3.0 or later ([LICENSE](./LICENSE))
 - **Website**: [eda.lixteen.com](https://eda.lixteen.com)
 
 ---
 
-## What changed in v1.1.4
+## What changed in v1.1.5
 
-Device Center keeps a single record per part. Eligible parts can be reviewed against the LCSC catalogue by code, manufacturer part number and package. Check the symbol, pad mapping and model, then confirm the part. This approval is tracked separately from physical first-article testing.
+Select the EasyEDA Pro .eprj3 file inside its original folder to import one board and its sheets. Keep the sch and pcb directories together. Review the import diagnostics for unmapped rules, graphics and 3D data, then refill copper zones. Select an Altium project file to resolve boards and sheets stored in different directories.
 
-A local PDF, TXT or CSV file is optional. Text matching helps locate the part number and package. Changes to reviewed resources invalidate the approval.
+The Windows updater adapts parallel downloads to connection speed and resumes verified ranges. When a matching installer is cached and the update includes a signed block map, the client can reuse local data and verify the complete installer before running it.
 
 ## Core Capabilities
 

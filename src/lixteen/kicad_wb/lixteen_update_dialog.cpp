@@ -110,7 +110,7 @@ std::string FormatMegabytes(std::uint64_t aBytes)
 {
     const double mb = static_cast<double>(aBytes) / (1024.0 * 1024.0);
     std::ostringstream oss;
-    oss << std::fixed << std::setprecision(1) << mb << " MB";
+    oss << std::fixed << std::setprecision(1) << mb << " MiB";
     return oss.str();
 }
 
@@ -123,11 +123,11 @@ std::string FormatSpeed(double aBytesPerSec)
     std::ostringstream oss;
     if (aBytesPerSec >= 1024.0 * 1024.0)
     {
-        oss << std::fixed << std::setprecision(1) << (aBytesPerSec / (1024.0 * 1024.0)) << " MB/s";
+        oss << std::fixed << std::setprecision(1) << (aBytesPerSec / (1024.0 * 1024.0)) << " MiB/s";
     }
     else
     {
-        oss << std::fixed << std::setprecision(0) << (aBytesPerSec / 1024.0) << " KB/s";
+        oss << std::fixed << std::setprecision(0) << (aBytesPerSec / 1024.0) << " KiB/s";
     }
     return oss.str();
 }
@@ -493,13 +493,13 @@ void LixteenUpdateDialog::applyCheckResult(const lixteen::update::UpdateCheckRes
     {
         m_subtitleLbl->SetLabel(wxString::FromUTF8(
             "当前版本 " + curVerDisp + " → 热补丁 #" + std::to_string(m.hotfix_rev) +
-            " · 安装包 " + FormatMegabytes(m.size)));
+            " · 完整包 " + FormatMegabytes(m.size)));
     }
     else
     {
         m_subtitleLbl->SetLabel(wxString::FromUTF8(
             "当前版本 " + curVerDisp + " → 新版本 " + targetVerDisp +
-            " · 安装包 " + FormatMegabytes(m.size)));
+            " · 完整包 " + FormatMegabytes(m.size)));
     }
     std::string noteBody = aResult.is_hotfix
                                ? ("发现同版本热补丁更新 ViaLeap " + targetVerDisp)
@@ -647,7 +647,7 @@ void LixteenUpdateDialog::startDownloadAsync()
                         wxString::FromUTF8(fmDisp), MacBadgeTone::Accent, true);
                     dlg->m_subtitleLbl->SetLabel(wxString::FromUTF8(
                         "当前版本 v" + dlg->m_options.current_version + " → 最新版 " +
-                        fmDisp + " · 安装包 " + FormatMegabytes(fm.size)));
+                        fmDisp + " · 完整包 " + FormatMegabytes(fm.size)));
                     std::string noteBody = freshCheck.is_hotfix
                                                ? ("发现更新的热补丁 ViaLeap " + fmDisp)
                                                : ("发现更新的正式版本 ViaLeap " + fmDisp);
@@ -705,19 +705,25 @@ void LixteenUpdateDialog::startDownloadAsync()
                         return;
                     }
                     dlg->m_progressBar->SetProgress(prog.percent, false);
-                    const std::string spdTxt = FormatSpeed(prog.speed_bytes_per_sec);
-                    dlg->m_progressLbl->SetLabel(wxString::FromUTF8(
-                        "正在多线程并行下载并校验 " + std::to_string(prog.percent) + "% (" +
-                        FormatMegabytes(prog.downloaded_bytes) + " / " +
-                        FormatMegabytes(prog.total_bytes) + ")" +
-                        (spdTxt.empty() ? std::string() : (" · " + spdTxt))));
+                    using Kind = lixteen::update::TransferKind;
+                    std::string label = prog.kind == Kind::Delta ? "增量下载" :
+                                        prog.kind == Kind::FullFallback ? "回退全量" : "全量下载";
+                    if (prog.resumed_bytes) label += " · 续传";
+                    if (prog.percent == 100) label = "校验通过";
+                    else if (prog.downloaded_bytes == prog.total_bytes) label = "正在校验安装包";
+                    const std::string speed = FormatSpeed(prog.speed_bytes_per_sec);
+                    label += "  " + std::to_string(prog.percent) + "%   " +
+                             FormatMegabytes(prog.downloaded_bytes) + " / " +
+                             FormatMegabytes(prog.total_bytes);
+                    if (!speed.empty()) label += " · " + speed;
+                    dlg->m_progressLbl->SetLabel(wxString::FromUTF8(label));
                 });
             },
             cancelToken.get());
 
-        wxTheApp->CallAfter([weakSelf, res, targetManifest]() {
+        wxTheApp->CallAfter([weakSelf, cancelToken, res, targetManifest]() {
             LixteenUpdateDialog* dlg = weakSelf.get();
-            if (!dlg)
+            if (!dlg || (cancelToken && cancelToken->load(std::memory_order_relaxed)))
             {
                 return;
             }

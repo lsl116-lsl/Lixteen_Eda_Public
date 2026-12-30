@@ -89,6 +89,7 @@ add_library(lixteen_core STATIC
     cad/efficiency_ops.cpp
     cad/sch_pro_ops.cpp
     import/import_orchestrator.cpp
+    import/eprj3.cpp
     import/pcb_outline_detector.cpp
     ai/ai_check_engine.cpp
     ai/ai_credential_store.cpp

@@ -35,6 +35,8 @@ struct UpdateManifest
     bool          require_authenticode = false;
     std::string   publisher_thumbprint;
     std::string   manifest_signature;  ///< ECDSA P-256 / SHA-256, 64-byte IEEE P1363 signature as hex
+    std::string   delta_map;       ///< Optional signed copy ranges from an exact cached installer
+    std::string   delta_signature; ///< Independent signature, old clients still verify v1
 };
 
 struct UpdateCheckResult
@@ -49,12 +51,17 @@ struct UpdateCheckResult
     std::string    error_message;
 };
 
+enum class TransferKind { Full, Delta, FullFallback };
+
 struct DownloadProgress
 {
     std::uint64_t downloaded_bytes    = 0;
     std::uint64_t total_bytes         = 0;
     int           percent             = 0;
     double        speed_bytes_per_sec = 0.0;
+    TransferKind  kind = TransferKind::Full;
+    std::uint64_t reused_bytes = 0;  ///< Local copy, excluded from network total and speed
+    std::uint64_t resumed_bytes = 0; ///< Already downloaded, included in total but excluded from speed
 };
 
 struct DownloadVerifyResult

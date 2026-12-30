@@ -510,15 +510,15 @@ int KICAD_MANAGER_CONTROL::openProject( const wxString& aDefaultDir )
 {
     wxString wildcard =
             wxString::FromUTF8(
-                    "All Supported Projects (*.kicad_pro;*.pro;*.PrjPcb;*.opj;*.epro;*.eprj;*.epf)|"
-                    "*.kicad_pro;*.pro;*.PrjPcb;*.SchDoc;*.PcbDoc;*.opj;*.dsn;*.brd;*.mcm;*.sip;"
-                    "*.epro;*.eprj;*.epro2;*.zip;*.json;*.epf;*.asc;*.pcb;*.txt;*.sch;*.csa;*.cpa|" )
+                    "All Supported Projects (*.kicad_pro;*.pro;*.PrjPcb;*.prj;*.opj;*.epro;*.eprj;*.eprj3;*.epf)|"
+                    "*.kicad_pro;*.pro;*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc;*.opj;*.dsn;*.brd;*.mcm;*.sip;"
+                    "*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json;*.epf;*.asc;*.pcb;*.txt;*.sch;*.csa;*.cpa|" )
             + FILEEXT::AllProjectFilesWildcard() + "|" + FILEEXT::ProjectFileWildcard() + "|"
             + FILEEXT::LegacyProjectFileWildcard() + "|"
             + wxString::FromUTF8(
-                    "Altium Designer (*.PrjPcb;*.SchDoc;*.PcbDoc)|*.PrjPcb;*.SchDoc;*.PcbDoc|"
+                    "Altium Designer (*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc)|*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc|"
                     "Cadence OrCAD / Allegro (*.opj;*.dsn;*.brd;*.mcm;*.sip)|*.opj;*.dsn;*.brd;*.mcm;*.sip|"
-                    "嘉立创 EDA (*.epro;*.eprj;*.epro2;*.zip;*.json)|*.epro;*.eprj;*.epro2;*.zip;*.json|"
+                    "嘉立创 EDA (*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json)|*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json|"
                     "PADS / EAGLE / CADSTAR (*.epf;*.asc;*.pcb;*.txt;*.sch;*.brd;*.csa;*.cpa)|"
                     "*.epf;*.asc;*.pcb;*.txt;*.sch;*.brd;*.csa;*.cpa|"
                     "All files (*.*)|*.*" );

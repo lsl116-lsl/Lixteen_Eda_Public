@@ -1,5 +1,6 @@
 #include "lixteen/update/auto_updater.h"
 #include "update_public_key.h"
+#include "download_checkpoint.h"
 #include "lixteen/util/str.h"
 
 #ifdef _MSC_VER
@@ -476,7 +477,8 @@ WinHttpGetOutcome ExecuteWinHttpRequestOnConnect(
     const std::function<bool(const char* data, DWORD len)>& aOnChunk,
     const std::atomic<bool>*                                aCancelFlag,
     bool                                                    aSendNoCache,
-    const std::atomic<bool>*                                aExtraAbortFlag = nullptr)
+    const std::atomic<bool>*                                aExtraAbortFlag = nullptr,
+    std::uint64_t                                           aRangeTotal = 0)
 {
     WinHttpGetOutcome out;
     auto isAborted = [&]() {
@@ -555,6 +557,22 @@ WinHttpGetOutcome ExecuteWinHttpRequestOnConnect(
             WINHTTP_NO_HEADER_INDEX))
     {
         out.content_length = _wcstoui64(lenBuf, nullptr, 10);
+    }
+
+    if (aRangeTotal && statusCode == 206)
+    {
+        wchar_t value[128]{};
+        DWORD bytes = sizeof(value);
+        const std::wstring expected = L"bytes " + Utf8ToWide(aRangeHeaderUtf8.substr(6)) +
+                                      L"/" + std::to_wstring(aRangeTotal);
+        if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_RANGE,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, value, &bytes, WINHTTP_NO_HEADER_INDEX) ||
+            _wcsicmp(value, expected.c_str()) != 0)
+        {
+            ::WinHttpCloseHandle(hRequest);
+            out.error_message = "服务器返回的分段位置与请求不一致";
+            return out;
+        }
     }
 
     if (aOnHeaders && !aOnHeaders(statusCode, out.content_length))
@@ -686,7 +704,8 @@ WinHttpGetOutcome ExecuteWinHttpGet(
         ::WinHttpCloseHandle(hConnect);
         ::WinHttpCloseHandle(hSession);
 
-        if (out.ok || out.cancelled)
+        // A response may already have advanced the sink. Only switch proxies before headers.
+        if (out.ok || out.cancelled || out.status_code != 0)
         {
             return out;
         }
@@ -1389,6 +1408,13 @@ bool ParseUpdateManifestJson(std::string_view aJsonText,
         NormalizeHexThumbprint(j.value("publisher_thumbprint", std::string()));
 
     m.manifest_signature = j.value("manifest_signature", std::string());
+    // A malformed optional extension must never make a valid full update unavailable.
+    if (j.contains("delta_map") && j["delta_map"].is_string() &&
+        j.contains("delta_signature") && j["delta_signature"].is_string())
+    {
+        m.delta_map = j["delta_map"].get<std::string>();
+        m.delta_signature = j["delta_signature"].get<std::string>();
+    }
 
     aOutManifest = std::move(m);
     return true;
@@ -1445,18 +1471,15 @@ std::string ManifestSigningPayload(const UpdateManifest& m)
 }
 }
 
-bool VerifyUpdateManifestSignature(const UpdateManifest& m)
+static bool VerifySignedBytes(std::string payload, std::string_view signatureHex)
 {
     std::array<UCHAR, 72> publicKey{};
     std::array<UCHAR, 64> signature{};
     std::array<UCHAR, 32> digest{};
     if (!DecodeUpdateHex(kUpdatePublicKeyHex, publicKey) ||
-        !DecodeUpdateHex(m.manifest_signature, signature) ||
-        ((m.require_authenticode || !m.publisher_thumbprint.empty()) &&
-         !DecodeUpdateHex(m.publisher_thumbprint, digest)))
+        !DecodeUpdateHex(signatureHex, signature))
         return false;
 
-    auto payload = ManifestSigningPayload(m);
     if (payload.size() > UINT32_MAX ||
         !BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
                                    reinterpret_cast<PUCHAR>(payload.data()),
@@ -1476,6 +1499,24 @@ bool VerifyUpdateManifestSignature(const UpdateManifest& m)
                                                   static_cast<ULONG>(signature.size()), 0);
     BCryptDestroyKey(key);
     return BCRYPT_SUCCESS(status);
+}
+
+bool VerifyUpdateManifestSignature(const UpdateManifest& m)
+{
+    std::array<UCHAR, 32> thumbprint{};
+    if ((m.require_authenticode || !m.publisher_thumbprint.empty()) &&
+        !DecodeUpdateHex(m.publisher_thumbprint, thumbprint))
+        return false;
+    return VerifySignedBytes(ManifestSigningPayload(m), m.manifest_signature);
+}
+
+static transfer::Delta VerifiedDelta(const UpdateManifest& m)
+{
+    if (m.delta_map.empty() || m.delta_map.size() > 32768 ||
+        !VerifySignedBytes("ViaLeap/Windows-x64/delta/v1\n" + m.sha256 + "\n" + m.delta_map,
+                           m.delta_signature))
+        return {};
+    return transfer::ParseMap(m.delta_map, m.size);
 }
 
 std::string ComputeFileSha256Hex(const std::filesystem::path& aFilePath,
@@ -1696,6 +1737,296 @@ std::filesystem::path ResolveCachedInstallerPath(const UpdateManifest&        aM
     return aCacheDir / ("LixteenEDA-Setup-" + safeVer + ".exe");
 }
 
+namespace
+{
+using Clock = std::chrono::steady_clock;
+using ProgressFn = std::function<void(const DownloadProgress&)>;
+
+struct TransferStats
+{
+    TransferKind kind = TransferKind::Full;
+    std::uint64_t reused = 0, resumed = 0, received = 0, total = 0;
+    Clock::time_point start = Clock::now();
+    std::deque<std::pair<Clock::time_point, std::uint64_t>> samples;
+
+    double average() const
+    {
+        return received / std::max(.001, std::chrono::duration<double>(Clock::now() - start).count());
+    }
+
+    void emit(const ProgressFn& notify, bool verified = false)
+    {
+        if (!notify) return;
+        const auto now = Clock::now();
+        if (!verified && resumed + received < total && !samples.empty() &&
+            now - samples.back().first < std::chrono::milliseconds(80))
+            return;
+        samples.emplace_back(now, received);
+        while (samples.size() > 2 && now - samples[1].first > std::chrono::milliseconds(1500))
+            samples.pop_front();
+        const double dt = std::chrono::duration<double>(now - samples.front().first).count();
+        const double speed = verified ? average() :
+            (dt > 0 ? (received - samples.front().second) / dt : 0);
+        const auto done = resumed + received;
+        const int pct = verified ? 100 : static_cast<int>(
+            std::min<std::uint64_t>(99, 100 * done / std::max<std::uint64_t>(1, total)));
+        notify({done, total, pct, speed, kind, reused, resumed});
+    }
+};
+
+enum class Status { Complete, NeedFull, Limited, Disk, Cancelled, Network };
+
+struct RangeConnection
+{
+    HINTERNET session = nullptr, connect = nullptr;
+    void reset()
+    {
+        if (connect) ::WinHttpCloseHandle(connect);
+        if (session) ::WinHttpCloseHandle(session);
+        connect = session = nullptr;
+    }
+    ~RangeConnection() { reset(); }
+};
+
+// Each HTTP job owns an exclusive interval. Slow transfers yield after a
+// checkpoint or reconnect at the first unread byte, never racing a duplicate.
+Status FetchRanges(const UpdateManifest& m, transfer::Checkpoint& file,
+                   TransferStats& stats, const ProgressFn& progress,
+                   const std::atomic<bool>* cancel)
+{
+    using namespace transfer;
+    std::deque<std::size_t> queue;
+    for (std::size_t i = 0; i < file.blocks.size(); ++i)
+        if (file.blocks[i] == '0') queue.push_back(i);
+    stats.emit(progress);
+    if (queue.empty()) return Status::Complete;
+
+    ParsedWinHttpUrl url;
+    if (!ParseWinHttpUrl(m.url, url, nullptr)) return Status::Network;
+    const auto probe = ExecuteWinHttpGet(m.url, "bytes=0-0", 10000,
+        [](DWORD, std::uint64_t) { return false; }, nullptr, cancel);
+    if (probe.cancelled) return Status::Cancelled;
+    if (probe.status_code == 429 || probe.status_code == 403) return Status::Limited;
+    if (!probe.ok) return Status::Network;
+    if (probe.status_code != 206) return Status::NeedFull;
+
+    const std::string proxy = IsLocalHostName(url.host) ? "" : DetectProxyHostPortForWinHttp();
+    std::mutex mutex;
+    std::atomic<bool> aborted{false};
+    Status status = Status::Complete;
+    auto stop = [&](Status why) {
+        std::lock_guard guard(mutex);
+        if (!aborted.exchange(true) || why == Status::Limited) status = why;
+    };
+    unsigned active = 2;
+    double peerRate = 0;
+    auto sampleTime = Clock::now();
+    std::uint64_t sampleBytes = 0;
+    auto worker = [&](unsigned id) {
+        RangeConnection conn;
+        double rate = 2 * Block;
+        while (!aborted.load())
+        {
+            if (cancel && cancel->load()) return stop(Status::Cancelled);
+            std::size_t first = 0, count = 0;
+            {
+                std::lock_guard guard(mutex);
+                if (queue.empty()) return;
+                if (id < active)
+                {
+                    first = queue.front();
+                    const auto want = Batch(rate, queue.size(), active);
+                    while (count < want && !queue.empty() && queue.front() == first + count)
+                    {
+                        ++count;
+                        queue.pop_front();
+                    }
+                }
+            }
+            if (!count)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                continue;
+            }
+
+            std::uint64_t next = first * Block;
+            const auto end = std::min(m.size, (first + count) * Block);
+            std::vector<char> buf;
+            buf.reserve(Block);
+            unsigned failures = 0;
+            while (next < end && !aborted.load())
+            {
+                if (cancel && cancel->load()) return stop(Status::Cancelled);
+                if (!conn.connect && !OpenWinHttpSessionAndConnect(url, probe.used_proxy_mode,
+                        proxy, 6000, conn.session, conn.connect, nullptr, 6000))
+                    return stop(Status::Network);
+
+                const auto begin = Clock::now();
+                const auto from = next;
+                bool accepted = false, slow = false, diskError = false, invalid = false;
+                auto headers = [&](DWORD code, std::uint64_t length) {
+                    accepted = code == 206 && (!length || length == end - from);
+                    return accepted;
+                };
+                auto chunk = [&](const char* p, DWORD len) {
+                    if (!accepted || len > end - next)
+                    {
+                        invalid = true;
+                        return false;
+                    }
+                    while (len)
+                    {
+                        const auto i = next / Block;
+                        const auto n = std::min<std::uint64_t>(len, file.bytes(i) - buf.size());
+                        buf.insert(buf.end(), p, p + n);
+                        next += n;
+                        p += n;
+                        len -= static_cast<DWORD>(n);
+                        if (buf.size() != file.bytes(i)) continue;
+                        std::lock_guard guard(mutex);
+                        if (aborted.load()) return false;
+                        if (!file.put(i, buf.data(), 'D'))
+                        {
+                            diskError = true;
+                            return false;
+                        }
+                        stats.received += buf.size();
+                        sampleBytes += buf.size();
+                        buf.clear();
+                        const auto now = Clock::now();
+                        const double dt = std::chrono::duration<double>(now - sampleTime).count();
+                        if (dt >= .5 || (active == 2 && sampleBytes >= 4 * Block))
+                        {
+                            // Downshift one step at a time on a congested path.
+                            const unsigned target = Workers(sampleBytes / std::max(dt, .001));
+                            active = target < active ? active - 2 : target;
+                            sampleTime = now;
+                            sampleBytes = 0;
+                        }
+                        stats.emit(progress);
+                    }
+                    if (next < end && !failures)
+                    {
+                        const double dt = std::chrono::duration<double>(Clock::now() - begin).count();
+                        if (dt >= 2.5)
+                        {
+                            std::lock_guard guard(mutex);
+                            const auto bps = (next - from) / dt;
+                            slow = (peerRate >= 512 * 1024 && bps < peerRate / 5 && bps < 256 * 1024);
+                        }
+                    }
+                    return !slow;
+                };
+                const std::string range = "bytes=" + std::to_string(from) + "-" + std::to_string(end - 1);
+                auto response = ExecuteWinHttpRequestOnConnect(conn.connect, url, range,
+                    headers, chunk, cancel, false, &aborted, m.size);
+                if (response.cancelled) return stop(Status::Cancelled);
+                if (response.status_code == 403 || response.status_code == 429) return stop(Status::Limited);
+                if (aborted.load()) return;
+                if (diskError) return stop(Status::Disk);
+                if (invalid || (response.status_code == 206 && !accepted) ||
+                    response.status_code == 200 || response.status_code == 416)
+                    return stop(Status::NeedFull);
+                if (response.ok && accepted && next == end)
+                {
+                    const double dt = std::max(.001, std::chrono::duration<double>(Clock::now() - begin).count());
+                    rate = (next - from) / dt;
+                    std::lock_guard guard(mutex);
+                    peerRate = std::max(rate, peerRate * .9);
+                    break;
+                }
+                if (next == end || ++failures > 2) return stop(Status::NeedFull);
+                conn.reset();
+                if (!slow) std::this_thread::sleep_for(std::chrono::milliseconds(150 * failures));
+            }
+        }
+    };
+    std::vector<std::jthread> pool;
+    const auto maxWorkers = std::min<std::size_t>(8, queue.size());
+    try
+    {
+        for (unsigned i = 0; i < maxWorkers; ++i) pool.emplace_back(worker, i);
+    }
+    catch (const std::system_error&)
+    {
+        stop(Status::Network);
+    }
+    pool.clear();
+    return status;
+}
+
+// Only restart after the server accepts a complete, bounded GET. A 403/429,
+// cancellation or offline failure must not destroy a usable checkpoint.
+Status FetchFull(const UpdateManifest& m, transfer::Checkpoint& file,
+                 TransferStats& stats, const ProgressFn& progress,
+                 const std::atomic<bool>* cancel)
+{
+    bool diskError = false, accepted = false;
+    std::vector<char> buf;
+    buf.reserve(transfer::Block);
+    const auto result = ExecuteWinHttpGet(m.url, {}, 20000,
+        [&](DWORD code, std::uint64_t length) {
+            if (code != 200 || (length && length != m.size)) return false;
+            if (!file.restart())
+            {
+                diskError = true;
+                return false;
+            }
+            stats = {};
+            stats.kind = TransferKind::FullFallback;
+            stats.total = m.size;
+            stats.emit(progress);
+            accepted = true;
+            return true;
+        },
+        [&](const char* data, DWORD len) {
+            if (!accepted || len > m.size - stats.received - buf.size()) return false;
+            while (len)
+            {
+                const auto block = stats.received / transfer::Block;
+                const auto n = std::min<std::uint64_t>(len, file.bytes(block) - buf.size());
+                buf.insert(buf.end(), data, data + n);
+                len -= static_cast<DWORD>(n);
+                data += n;
+                if (buf.size() == file.bytes(block))
+                {
+                    if (!file.put(block, buf.data(), 'D'))
+                    {
+                        diskError = true;
+                        return false;
+                    }
+                    stats.received += buf.size();
+                    buf.clear();
+                    stats.emit(progress);
+                }
+            }
+            return true;
+        }, cancel);
+    if (result.cancelled) return Status::Cancelled;
+    if (result.status_code == 429 || result.status_code == 403) return Status::Limited;
+    if (diskError) return Status::Disk;
+    return result.ok && accepted && stats.received == m.size ? Status::Complete : Status::Network;
+}
+
+std::filesystem::path FindBase(const std::filesystem::path& dir, const transfer::Delta& delta,
+                               const std::atomic<bool>* cancel)
+{
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    {
+        if (cancel && cancel->load()) break;
+        const auto& p = it->path();
+        if (p.extension() != ".exe" || !p.filename().wstring().starts_with(L"LixteenEDA-Setup-"))
+            continue;
+        std::error_code err;
+        if (it->is_regular_file(err) && !it->is_symlink(err) && it->file_size(err) == delta.baseSize &&
+            ComputeFileSha256Hex(p) == delta.baseHash)
+            return p;
+    }
+    return {};
+}
+} // namespace
+
 static DownloadVerifyResult DownloadPayload(
     const UpdateManifest&                               aManifest,
     const std::filesystem::path&                        aCacheDir,
@@ -1786,14 +2117,32 @@ static DownloadVerifyResult DownloadPayload(
 
     const std::filesystem::path finalPath = ResolveCachedInstallerPath(aManifest, aCacheDir);
     const std::filesystem::path partPath(finalPath.wstring() + L".part");
+    if (!aManifest.size || aManifest.size > transfer::MaxBytes)
+    {
+        out.error_message = "安装包大小超出支持范围";
+        return out;
+    }
+    // Hold a per-target lease across recovery, verification and atomic replacement.
+    struct Lease
+    {
+        HANDLE file;
+        ~Lease() { if (file != INVALID_HANDLE_VALUE) ::CloseHandle(file); }
+    } lease{::CreateFileW((partPath.wstring() + L".lock").c_str(), GENERIC_WRITE, 0,
+                          nullptr, OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+    if (lease.file == INVALID_HANDLE_VALUE)
+    {
+        out.error_message = "更新缓存正在使用或无法写入";
+        return out;
+    }
 
     // Reuse cached installer if complete & verified
     if (std::filesystem::exists(finalPath, ec) &&
         std::filesystem::file_size(finalPath, ec) == aManifest.size)
     {
         const std::string existingSha = ComputeFileSha256Hex(finalPath);
-        if (existingSha == aManifest.sha256 && verifyAuthenticodeIfRequired(finalPath))
+        if (existingSha == aManifest.sha256)
         {
+            if (!verifyAuthenticodeIfRequired(finalPath)) return out;
             if (aOnProgress)
             {
                 aOnProgress(DownloadProgress{aManifest.size, aManifest.size, 100});
@@ -1803,853 +2152,104 @@ static DownloadVerifyResult DownloadPayload(
             out.actual_sha256  = existingSha;
             return out;
         }
-        std::filesystem::remove(finalPath, ec);
     }
 
-    std::uint64_t existingPartSize = 0;
-    if (std::filesystem::exists(partPath, ec))
-    {
-        existingPartSize = std::filesystem::file_size(partPath, ec);
-        if (existingPartSize >= aManifest.size)
-        {
-            std::filesystem::remove(partPath, ec);
-            existingPartSize = 0;
-        }
-    }
-
-    // Adaptive 2->6 worker Range downloader (256 KiB - 8 MiB chunks; expands to 6 streams only when
-    // warm CDN throughput >= 900 KiB/s is confirmed, keeping cold-origin transfers at 2 streams with
-    // stall-only eviction to avoid competing against narrow origin uplinks).
-    bool                parallelDone = false;
-    const std::uint64_t remainingBytes =
-        (existingPartSize < aManifest.size) ? (aManifest.size - existingPartSize) : 0ULL;
-    double completedSpeedBps = 0.0;
-
-    if (remainingBytes >= 2ULL * 1024ULL * 1024ULL)
-    {
-        bool       probeSupportsRange = false;
-        const auto probeRes           = ExecuteWinHttpGet(
-            aManifest.url,
-            "bytes=0-0",
-            12000,
-            [&](DWORD sc, std::uint64_t) {
-                probeSupportsRange = (sc == 206);
-                return false;
-            },
-            nullptr,
-            aCancelFlag,
-            false);
-
-        if (aCancelFlag && aCancelFlag->load(std::memory_order_relaxed))
-        {
-            out.cancelled     = true;
-            out.error_message = "下载已取消";
-            return out;
-        }
-
-        ParsedWinHttpUrl parsedUrl;
-        const bool       parsedOk =
-            probeSupportsRange && ParseWinHttpUrl(aManifest.url, parsedUrl, nullptr);
-        if (probeSupportsRange && parsedOk)
-        {
-            const std::string            namedProxy =
-                IsLocalHostName(parsedUrl.host) ? std::string() : DetectProxyHostPortForWinHttp();
-            const std::vector<ProxyMode> proxyPool  =
-                BuildProxyAttempts(parsedUrl.host, namedProxy);
-            const ProxyMode winningProxy = probeRes.used_proxy_mode;
-
-            HANDLE hAlloc = ::CreateFileW(
-                partPath.c_str(),
-                GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr,
-                existingPartSize > 0 ? OPEN_ALWAYS : CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (hAlloc != INVALID_HANDLE_VALUE)
-            {
-                LARGE_INTEGER li{};
-                li.QuadPart      = static_cast<LONGLONG>(aManifest.size);
-                const bool sized = ::SetFilePointerEx(hAlloc, li, nullptr, FILE_BEGIN) &&
-                                   ::SetEndOfFile(hAlloc);
-                ::CloseHandle(hAlloc);
-
-                if (sized)
-                {
-                    constexpr int       kMinWorkerCount = 2;
-                    constexpr int       kMaxWorkerCount = 6;
-                    const std::uint64_t chunkSize       = std::clamp<std::uint64_t>(
-                        (remainingBytes + 13ULL) / 14ULL,
-                        262144ULL,
-                        8ULL * 1024ULL * 1024ULL);
-
-                    struct ChunkSlot
-                    {
-                        std::uint64_t            start_off = 0;
-                        std::uint64_t            end_off   = 0;
-                        std::atomic<bool>        completed{false};
-                        std::atomic<int>         active_racers{0};
-                        std::atomic<std::int64_t> first_claim_ms{0};
-                    };
-
-                    std::deque<ChunkSlot> slots;
-                    for (std::uint64_t off = existingPartSize; off < aManifest.size; off += chunkSize)
-                    {
-                        ChunkSlot& s = slots.emplace_back();
-                        s.start_off  = off;
-                        s.end_off    = std::min<std::uint64_t>(off + chunkSize - 1ULL, aManifest.size - 1ULL);
-                    }
-
-                    const std::size_t          totalSlots = slots.size();
-                    std::atomic<std::size_t>   nextSlotIdx{0};
-                    std::atomic<std::size_t>   completedSlots{0};
-                    std::atomic<std::uint64_t> committedBytes{existingPartSize};
-                    std::atomic<std::uint64_t> liveStreamBytes{0};
-                    std::atomic<std::uint64_t> maxFastWorkerBps{0};
-                    std::atomic<int>           targetWorkerCount{kMinWorkerCount};
-                    std::atomic<int>           slowEvictCount{0};
-                    std::atomic<int>           hedgeBudget{2};
-                    std::atomic<bool>          rateLimited{false};
-                    std::atomic<bool>          allDone{false};
-                    std::atomic<bool>          anyFailed{false};
-                    std::atomic<bool>          anyCancelled{false};
-                    std::mutex                 errMtx;
-                    std::string                firstErr;
-                    std::mutex                 progMtx;
-                    const auto                 startTp    = std::chrono::steady_clock::now();
-                    auto                       lastEmitTp = startTp - std::chrono::milliseconds(200);
-                    std::deque<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>>
-                        speedWindow;
-
-                    auto updateAtomicMax = [](std::atomic<std::uint64_t>& aTarget,
-                                              std::uint64_t               aCandidate) {
-                        std::uint64_t prev = aTarget.load(std::memory_order_relaxed);
-                        while (aCandidate > prev &&
-                               !aTarget.compare_exchange_weak(
-                                   prev, aCandidate, std::memory_order_relaxed))
-                        {
-                        }
-                    };
-
-                    auto recordObservedThroughput = [&](std::uint64_t aBytes, std::int64_t aElapsedMs) {
-                        if (aBytes == 0)
-                        {
-                            return;
-                        }
-                        const std::int64_t safeMs = std::max<std::int64_t>(1, aElapsedMs);
-                        const std::uint64_t instBps =
-                            (aBytes * 1000ULL) / static_cast<std::uint64_t>(safeMs);
-                        if (aBytes >= 262144ULL || aElapsedMs >= 250)
-                        {
-                            updateAtomicMax(maxFastWorkerBps, instBps);
-                            if (instBps >= 921600ULL &&
-                                targetWorkerCount.load(std::memory_order_relaxed) < kMaxWorkerCount)
-                            {
-                                targetWorkerCount.store(kMaxWorkerCount, std::memory_order_release);
-                            }
-                        }
-                        const auto totalMs =
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now() - startTp)
-                                .count();
-                        if (totalMs >= 400 &&
-                            targetWorkerCount.load(std::memory_order_relaxed) < kMaxWorkerCount)
-                        {
-                            const std::uint64_t totalLive =
-                                liveStreamBytes.load(std::memory_order_relaxed);
-                            if (totalLive * 1000ULL >=
-                                static_cast<std::uint64_t>(totalMs) * 1258291ULL)
-                            {
-                                updateAtomicMax(maxFastWorkerBps, 1258291ULL);
-                                targetWorkerCount.store(kMaxWorkerCount, std::memory_order_release);
-                            }
-                        }
-                    };
-
-                    auto emitSpeedProgress = [&](bool aForce) {
-                        if (!aOnProgress)
-                        {
-                            return;
-                        }
-                        std::lock_guard<std::mutex> lk(progMtx);
-                        const auto now = std::chrono::steady_clock::now();
-                        if (!aForce &&
-                            std::chrono::duration<double>(now - lastEmitTp).count() < 0.08)
-                        {
-                            return;
-                        }
-                        lastEmitTp = now;
-
-                        const std::uint64_t totalLive =
-                            liveStreamBytes.load(std::memory_order_relaxed);
-                        speedWindow.emplace_back(now, totalLive);
-                        while (speedWindow.size() > 2 &&
-                               std::chrono::duration<double>(now - speedWindow.front().first)
-                                       .count() > 1.5)
-                        {
-                            speedWindow.pop_front();
-                        }
-
-                        double spd = 0.0;
-                        if (speedWindow.size() >= 2)
-                        {
-                            const double winDt = std::chrono::duration<double>(
-                                                     speedWindow.back().first -
-                                                     speedWindow.front().first)
-                                                     .count();
-                            const std::uint64_t winBytes =
-                                (speedWindow.back().second >= speedWindow.front().second)
-                                    ? (speedWindow.back().second - speedWindow.front().second)
-                                    : 0ULL;
-                            if (winDt >= 0.08 && winBytes > 0)
-                            {
-                                spd = static_cast<double>(winBytes) / winDt;
-                            }
-                        }
-                        if (spd <= 0.0)
-                        {
-                            const double elapsed = std::max(
-                                0.05, std::chrono::duration<double>(now - startTp).count());
-                            spd = static_cast<double>(totalLive) / elapsed;
-                        }
-
-                        const std::uint64_t committed =
-                            committedBytes.load(std::memory_order_relaxed);
-                        const std::uint64_t approxDisplay = std::min<std::uint64_t>(
-                            aManifest.size,
-                            (completedSlots.load(std::memory_order_relaxed) >= totalSlots)
-                                ? aManifest.size
-                                : std::max<std::uint64_t>(
-                                      committed,
-                                      std::min<std::uint64_t>(
-                                          aManifest.size > 65536ULL ? (aManifest.size - 65536ULL)
-                                                                    : aManifest.size,
-                                          existingPartSize + totalLive)));
-                        const int pct = static_cast<int>(std::min<std::uint64_t>(
-                            100ULL, (approxDisplay * 100ULL) / aManifest.size));
-                        aOnProgress(DownloadProgress{approxDisplay, aManifest.size, pct, spd});
-                    };
-
-                    if (aOnProgress)
-                    {
-                        const int initPct = static_cast<int>(
-                            std::min<std::uint64_t>(100ULL, (existingPartSize * 100ULL) / aManifest.size));
-                        aOnProgress(DownloadProgress{existingPartSize, aManifest.size, initPct, 0.0});
-                    }
-
-                    std::vector<std::thread> workers;
-                    workers.reserve(kMaxWorkerCount);
-                    for (int wi = 0; wi < kMaxWorkerCount; ++wi)
-                    {
-                        workers.emplace_back([&, wi]() {
-                            if (wi >= kMinWorkerCount)
-                            {
-                                while (!allDone.load(std::memory_order_relaxed) &&
-                                       !anyFailed.load(std::memory_order_relaxed) &&
-                                       !anyCancelled.load(std::memory_order_relaxed) &&
-                                       targetWorkerCount.load(std::memory_order_acquire) <= wi)
-                                {
-                                    if (aCancelFlag && aCancelFlag->load(std::memory_order_relaxed))
-                                    {
-                                        anyCancelled.store(true, std::memory_order_relaxed);
-                                        return;
-                                    }
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                                }
-                                if (allDone.load(std::memory_order_relaxed) ||
-                                    anyFailed.load(std::memory_order_relaxed) ||
-                                    anyCancelled.load(std::memory_order_relaxed))
-                                {
-                                    return;
-                                }
-                            }
-
-                            HANDLE hWrite = ::CreateFileW(
-                                partPath.c_str(),
-                                GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr,
-                                OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL,
-                                nullptr);
-                            if (hWrite == INVALID_HANDLE_VALUE)
-                            {
-                                anyFailed.store(true, std::memory_order_relaxed);
-                                std::lock_guard<std::mutex> lk(errMtx);
-                                if (firstErr.empty())
-                                    firstErr = "无法打开并行写入缓存文件";
-                                return;
-                            }
-
-                            HINTERNET hSession = nullptr;
-                            HINTERNET hConnect = nullptr;
-                            ProxyMode activeProxy = winningProxy;
-                            const int initDelayMs = wi * 10;
-                            if (initDelayMs > 0)
-                            {
-                                std::this_thread::sleep_for(std::chrono::milliseconds(initDelayMs));
-                            }
-
-                            auto resetConnection = [&](bool aAllowProxyRotate, bool aForceNewSession = false) {
-                                if (hConnect)
-                                {
-                                    ::WinHttpCloseHandle(hConnect);
-                                    hConnect = nullptr;
-                                }
-                                if (aForceNewSession && hSession)
-                                {
-                                    ::WinHttpCloseHandle(hSession);
-                                    hSession = nullptr;
-                                }
-                                if (aAllowProxyRotate && !proxyPool.empty())
-                                {
-                                    const int ev = slowEvictCount.load(std::memory_order_relaxed);
-                                    if (ev >= 2 && proxyPool.size() > 1)
-                                    {
-                                        const ProxyMode prevProxy = activeProxy;
-                                        activeProxy = proxyPool[static_cast<std::size_t>(ev) %
-                                                                proxyPool.size()];
-                                        if (activeProxy != prevProxy && hSession)
-                                        {
-                                            ::WinHttpCloseHandle(hSession);
-                                            hSession = nullptr;
-                                        }
-                                    }
-                                    else
-                                    {
-                                        activeProxy = winningProxy;
-                                    }
-                                }
-                                if (hSession)
-                                {
-                                    hConnect = ::WinHttpConnect(hSession, parsedUrl.host.c_str(), parsedUrl.port, 0);
-                                    if (hConnect)
-                                    {
-                                        return;
-                                    }
-                                    ::WinHttpCloseHandle(hSession);
-                                    hSession = nullptr;
-                                }
-                                (void)OpenWinHttpSessionAndConnect(
-                                    parsedUrl,
-                                    activeProxy,
-                                    namedProxy,
-                                    10000,
-                                    hSession,
-                                    hConnect,
-                                    nullptr,
-                                    20000);
-                            };
-
-                            resetConnection(false, true);
-
-                            auto downloadSlot = [&](std::size_t slotIdx, bool isHedge) -> bool {
-                                ChunkSlot&          slot = slots[slotIdx];
-                                const std::uint64_t startOff = slot.start_off;
-                                const std::uint64_t endOff   = slot.end_off;
-                                const std::uint64_t expectedChunkBytes =
-                                    (endOff - startOff) + 1ULL;
-                                const std::string chunkRange =
-                                    "bytes=" + std::to_string(startOff) + "-" +
-                                    std::to_string(endOff);
-
-                                const auto claimMs =
-                                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - startTp)
-                                        .count();
-                                std::int64_t expectedZero = 0;
-                                (void)slot.first_claim_ms.compare_exchange_strong(
-                                    expectedZero, claimMs, std::memory_order_relaxed);
-                                slot.active_racers.fetch_add(1, std::memory_order_relaxed);
-
-                                struct RacerGuard
-                                {
-                                    std::atomic<int>& counter;
-                                    ~RacerGuard()
-                                    {
-                                        counter.fetch_sub(1, std::memory_order_relaxed);
-                                    }
-                                } racerGuard{slot.active_racers};
-
-                                const int maxAttempts = isHedge ? 2 : 5;
-                                std::vector<char> chunkBuf;
-
-                                for (int attempt = 0; attempt < maxAttempts; ++attempt)
-                                {
-                                    if (slot.completed.load(std::memory_order_relaxed) ||
-                                        allDone.load(std::memory_order_relaxed) ||
-                                        anyFailed.load(std::memory_order_relaxed) ||
-                                        anyCancelled.load(std::memory_order_relaxed))
-                                    {
-                                        return true;
-                                    }
-                                    if (aCancelFlag && aCancelFlag->load(std::memory_order_relaxed))
-                                    {
-                                        anyCancelled.store(true, std::memory_order_relaxed);
-                                        return false;
-                                    }
-
-                                    if (!hConnect || attempt > 0)
-                                    {
-                                        resetConnection(attempt > 0);
-                                        if (!hConnect)
-                                        {
-                                            continue;
-                                        }
-                                    }
-
-                                    chunkBuf.clear();
-                                    chunkBuf.reserve(static_cast<std::size_t>(expectedChunkBytes));
-                                    DWORD chunkStatus = 0;
-                                    std::atomic<bool> abortReq{false};
-                                    const auto        reqStartTp = std::chrono::steady_clock::now();
-
-                                    auto onHdr = [&](DWORD sc, std::uint64_t contentLen) {
-                                        chunkStatus = sc;
-                                        if (sc != 206)
-                                        {
-                                            return false;
-                                        }
-                                        if (contentLen > 0 && contentLen != expectedChunkBytes)
-                                        {
-                                            return false;
-                                        }
-                                        return true;
-                                    };
-
-                                    bool hitSlowSocket = false;
-                                    auto onChunk = [&](const char* data, DWORD len) {
-                                        if (slot.completed.load(std::memory_order_relaxed) ||
-                                            allDone.load(std::memory_order_relaxed))
-                                        {
-                                            abortReq.store(true, std::memory_order_relaxed);
-                                            return false;
-                                        }
-                                        if (len == 0)
-                                        {
-                                            return true;
-                                        }
-                                        if (chunkBuf.size() + len > expectedChunkBytes)
-                                        {
-                                            return false;
-                                        }
-                                        chunkBuf.insert(chunkBuf.end(), data, data + len);
-                                        liveStreamBytes.fetch_add(len, std::memory_order_relaxed);
-                                        emitSpeedProgress(false);
-
-                                        const auto elapsedMs =
-                                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                std::chrono::steady_clock::now() - reqStartTp)
-                                                .count();
-                                        recordObservedThroughput(
-                                            static_cast<std::uint64_t>(chunkBuf.size()), elapsedMs);
-
-                                        // Evict slow sockets only when another path proved CDN edge
-                                        // speed (>= 1 MiB/s), or when a connection appears hung
-                                        // (< 32 KiB/s after >= 10s), so cold-origin transfers never
-                                        // abort healthy origin slices.
-                                        if (!slot.completed.load(std::memory_order_relaxed) &&
-                                            slowEvictCount.load(std::memory_order_relaxed) < 2)
-                                        {
-                                            const bool edgeHasFastRoute =
-                                                (maxFastWorkerBps.load(std::memory_order_relaxed) >=
-                                                 1048576ULL);
-                                            const bool severeRelativeSlow =
-                                                edgeHasFastRoute && elapsedMs >= 3000 &&
-                                                static_cast<std::uint64_t>(chunkBuf.size()) *
-                                                        1000ULL <
-                                                    static_cast<std::uint64_t>(elapsedMs) *
-                                                        327680ULL;
-                                            const bool stalledDeadSocket =
-                                                elapsedMs >= 10000 &&
-                                                static_cast<std::uint64_t>(chunkBuf.size()) *
-                                                        1000ULL <
-                                                    static_cast<std::uint64_t>(elapsedMs) *
-                                                        32768ULL;
-                                            if (severeRelativeSlow || stalledDeadSocket)
-                                            {
-                                                if (slowEvictCount.fetch_add(1, std::memory_order_relaxed) < 2)
-                                                {
-                                                    hitSlowSocket = true;
-                                                    abortReq.store(true, std::memory_order_relaxed);
-                                                    return false;
-                                                }
-                                            }
-                                        }
-                                        return true;
-                                    };
-
-                                    const WinHttpGetOutcome hr = ExecuteWinHttpRequestOnConnect(
-                                        hConnect,
-                                        parsedUrl,
-                                        chunkRange,
-                                        onHdr,
-                                        onChunk,
-                                        aCancelFlag,
-                                        false,
-                                        &abortReq);
-
-                                    const auto reqElapsedMs =
-                                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now() - reqStartTp)
-                                            .count();
-                                    if (hr.ok)
-                                    {
-                                        recordObservedThroughput(
-                                            static_cast<std::uint64_t>(chunkBuf.size()),
-                                            reqElapsedMs);
-                                    }
-
-                                    if (aCancelFlag && aCancelFlag->load(std::memory_order_relaxed))
-                                    {
-                                        anyCancelled.store(true, std::memory_order_relaxed);
-                                        return false;
-                                    }
-
-                                    if (chunkStatus == 403 || chunkStatus == 429)
-                                    {
-                                        rateLimited.store(true, std::memory_order_relaxed);
-                                        anyFailed.store(true, std::memory_order_relaxed);
-                                        std::lock_guard<std::mutex> lk(errMtx);
-                                        firstErr = "下载服务器触发临时频控 (HTTP " +
-                                                   std::to_string(chunkStatus) + ")，请 1–2 分钟后重试";
-                                        return false;
-                                    }
-
-                                    if (slot.completed.load(std::memory_order_relaxed) ||
-                                        allDone.load(std::memory_order_relaxed))
-                                    {
-                                        if (hitSlowSocket)
-                                        {
-                                            resetConnection(false, true);
-                                        }
-                                        return true;
-                                    }
-
-                                    if (hr.ok && chunkStatus == 206 &&
-                                        chunkBuf.size() == expectedChunkBytes)
-                                    {
-                                        if (!slot.completed.exchange(true, std::memory_order_acq_rel))
-                                        {
-                                            DWORD      writtenNow = 0;
-                                            OVERLAPPED ov{};
-                                            ov.Offset = static_cast<DWORD>(startOff & 0xFFFFFFFFULL);
-                                            ov.OffsetHigh = static_cast<DWORD>(startOff >> 32);
-                                            if (!::WriteFile(hWrite,
-                                                             chunkBuf.data(),
-                                                             static_cast<DWORD>(expectedChunkBytes),
-                                                             &writtenNow,
-                                                             &ov) ||
-                                                writtenNow != expectedChunkBytes)
-                                            {
-                                                slot.completed.store(false, std::memory_order_release);
-                                                anyFailed.store(true, std::memory_order_relaxed);
-                                                std::lock_guard<std::mutex> lk(errMtx);
-                                                if (firstErr.empty())
-                                                    firstErr = "写入更新分片失败";
-                                                return false;
-                                            }
-                                            committedBytes.fetch_add(expectedChunkBytes,
-                                                                     std::memory_order_relaxed);
-                                            const std::size_t doneCnt =
-                                                completedSlots.fetch_add(1, std::memory_order_acq_rel) +
-                                                1;
-                                            if (doneCnt >= totalSlots)
-                                            {
-                                                allDone.store(true, std::memory_order_release);
-                                            }
-                                            emitSpeedProgress(doneCnt >= totalSlots);
-                                        }
-                                        return true;
-                                    }
-
-                                    // Drop the slow/broken socket so the next retry opens a clean path
-                                    resetConnection(true, hitSlowSocket);
-                                }
-
-                                return slot.completed.load(std::memory_order_relaxed) || isHedge;
-                            };
-
-                            // Phase 1: Work-stealing main queue
-                            while (!allDone.load(std::memory_order_relaxed) &&
-                                   !anyFailed.load(std::memory_order_relaxed) &&
-                                   !anyCancelled.load(std::memory_order_relaxed))
-                            {
-                                const std::size_t slotIdx =
-                                    nextSlotIdx.fetch_add(1, std::memory_order_relaxed);
-                                if (slotIdx >= totalSlots)
-                                {
-                                    break;
-                                }
-                                if (!downloadSlot(slotIdx, false))
-                                {
-                                    if (!anyCancelled.load(std::memory_order_relaxed))
-                                    {
-                                        anyFailed.store(true, std::memory_order_relaxed);
-                                        std::lock_guard<std::mutex> lk(errMtx);
-                                        if (firstErr.empty())
-                                        {
-                                            firstErr = "并行分片下载失败，请检查网络连接";
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-
-                            // Phase 2: Tail-chunk hedging (fast workers race remaining slow tail slots)
-                            while (!allDone.load(std::memory_order_relaxed) &&
-                                   !anyFailed.load(std::memory_order_relaxed) &&
-                                   !anyCancelled.load(std::memory_order_relaxed))
-                            {
-                                if (aCancelFlag && aCancelFlag->load(std::memory_order_relaxed))
-                                {
-                                    anyCancelled.store(true, std::memory_order_relaxed);
-                                    break;
-                                }
-
-                                const auto nowMs =
-                                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - startTp)
-                                        .count();
-                                std::size_t hedgeIdx = totalSlots;
-                                for (std::size_t si = 0; si < totalSlots; ++si)
-                                {
-                                    ChunkSlot& cand = slots[si];
-                                    if (cand.completed.load(std::memory_order_relaxed))
-                                    {
-                                        continue;
-                                    }
-                                    const int racers = cand.active_racers.load(std::memory_order_relaxed);
-                                    const std::int64_t claimMs =
-                                        cand.first_claim_ms.load(std::memory_order_relaxed);
-                                    const bool allowSpeculativeHedge =
-                                        (maxFastWorkerBps.load(std::memory_order_relaxed) >=
-                                         1048576ULL);
-                                    if (racers == 0 ||
-                                        (allowSpeculativeHedge && racers < 2 && claimMs > 0 &&
-                                         (nowMs - claimMs) >= 4000 &&
-                                         hedgeBudget.fetch_sub(1, std::memory_order_relaxed) > 0))
-                                    {
-                                        hedgeIdx = si;
-                                        break;
-                                    }
-                                }
-                                if (hedgeIdx < totalSlots)
-                                {
-                                    (void)downloadSlot(hedgeIdx, true);
-                                    continue;
-                                }
-
-                                if (completedSlots.load(std::memory_order_relaxed) >= totalSlots)
-                                {
-                                    allDone.store(true, std::memory_order_release);
-                                    break;
-                                }
-                                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                            }
-
-                            if (hConnect) ::WinHttpCloseHandle(hConnect);
-                            if (hSession) ::WinHttpCloseHandle(hSession);
-                            ::CloseHandle(hWrite);
-                        });
-                    }
-
-                    for (auto& w : workers)
-                    {
-                        if (w.joinable()) w.join();
-                    }
-
-                    const double finalElapsed = std::max(
-                        0.05, std::chrono::duration<double>(std::chrono::steady_clock::now() - startTp)
-                                  .count());
-                    completedSpeedBps = static_cast<double>(remainingBytes) / finalElapsed;
-
-                    if (anyCancelled.load(std::memory_order_relaxed) ||
-                        (aCancelFlag && aCancelFlag->load(std::memory_order_relaxed)))
-                    {
-                        std::filesystem::remove(partPath, ec);
-                        out.cancelled     = true;
-                        out.error_message = "下载已取消";
-                        return out;
-                    }
-                    if (!anyFailed.load(std::memory_order_relaxed) &&
-                        completedSlots.load(std::memory_order_relaxed) >= totalSlots &&
-                        committedBytes.load(std::memory_order_relaxed) == aManifest.size)
-                    {
-                        parallelDone = true;
-                    }
-                    else if (rateLimited.load(std::memory_order_relaxed))
-                    {
-                        std::filesystem::remove(partPath, ec);
-                        out.error_message = firstErr;
-                        return out;
-                    }
-                    else
-                    {
-                        std::filesystem::remove(partPath, ec);
-                        existingPartSize = 0;
-                    }
-                }
-                else
-                {
-                    std::filesystem::remove(partPath, ec);
-                    existingPartSize = 0;
-                }
-            }
-        }
-    }
-
-    if (!parallelDone)
-    {
-        std::string rangeHdr;
-        if (existingPartSize > 0)
-        {
-            rangeHdr = "bytes=" + std::to_string(existingPartSize) + "-";
-        }
-
-        std::ofstream fileStream;
-        std::uint64_t writtenBytes   = 0;
-        std::uint64_t expectedTotal  = aManifest.size;
-        DWORD         httpStatus     = 0;
-        const auto    singleStart    = std::chrono::steady_clock::now();
-        auto          lastSingleEmit = singleStart - std::chrono::milliseconds(200);
-        std::uint64_t sessionBytes   = 0;
-
-        const auto httpRes = ExecuteWinHttpGet(
-            aManifest.url,
-            rangeHdr,
-            20000,
-            [&](DWORD sc, std::uint64_t contentLen) {
-                httpStatus = sc;
-                if (sc == 206 && existingPartSize > 0)
-                {
-                    fileStream.open(partPath, std::ios::binary | std::ios::app);
-                    writtenBytes = existingPartSize;
-                    if (expectedTotal == 0 && contentLen > 0)
-                    {
-                        expectedTotal = existingPartSize + contentLen;
-                    }
-                    return fileStream.is_open();
-                }
-                if (sc == 200)
-                {
-                    fileStream.open(partPath, std::ios::binary | std::ios::trunc);
-                    writtenBytes = 0;
-                    if (expectedTotal == 0 && contentLen > 0)
-                    {
-                        expectedTotal = contentLen;
-                    }
-                    return fileStream.is_open();
-                }
-                return false;
-            },
-            [&](const char* data, DWORD len) {
-                if (!fileStream.is_open())
-                {
-                    return false;
-                }
-                fileStream.write(data, len);
-                if (!fileStream.good())
-                {
-                    return false;
-                }
-                writtenBytes += len;
-                sessionBytes += len;
-                if (aOnProgress)
-                {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (std::chrono::duration<double>(now - lastSingleEmit).count() >= 0.08)
-                    {
-                        lastSingleEmit            = now;
-                        const std::uint64_t denom = (expectedTotal > 0) ? expectedTotal : writtenBytes;
-                        const int           pct   = denom > 0
-                                                        ? static_cast<int>(std::min<std::uint64_t>(
-                                                              100ULL, (writtenBytes * 100ULL) / denom))
-                                                        : 0;
-                        const double elapsed =
-                            std::max(0.001,
-                                     std::chrono::duration<double>(now - singleStart).count());
-                        const double spd = static_cast<double>(sessionBytes) / elapsed;
-                        aOnProgress(DownloadProgress{writtenBytes, expectedTotal, pct, spd});
-                    }
-                }
-                return true;
-            },
-            aCancelFlag,
-            false);
-
-        if (fileStream.is_open())
-        {
-            fileStream.flush();
-            fileStream.close();
-        }
-
-        if (httpRes.cancelled)
-        {
-            out.cancelled     = true;
-            out.error_message = "下载已取消";
-            return out;
-        }
-        if (!httpRes.ok || (httpStatus != 200 && httpStatus != 206))
-        {
-            out.error_message = httpRes.error_message.empty()
-                                    ? ("安装包下载失败 (HTTP " + std::to_string(httpStatus) + ")")
-                                    : httpRes.error_message;
-            return out;
-        }
-    }
-
-    const std::uint64_t actualSize = std::filesystem::file_size(partPath, ec);
-    if (actualSize != aManifest.size)
-    {
-        std::filesystem::remove(partPath, ec);
-        out.error_message = "安装包文件大小校验失败";
+    const auto cancelled = [&] { return aCancelFlag && aCancelFlag->load(); };
+    auto fail = [&](Status why) {
+        out.cancelled = why == Status::Cancelled || cancelled();
+        if (out.cancelled) out.error_message = "下载已取消，已保留完成的分片";
+        else if (why == Status::Disk) out.error_message = "无法写入更新缓存，请检查可用空间或目录权限";
+        else if (why == Status::Limited) out.error_message = "更新服务器拒绝请求或限流，请稍后重试";
+        else out.error_message = "更新下载中断，重试时将从已保存的分片继续";
         return out;
-    }
-
-    std::string hashErr;
-    out.actual_sha256 = ComputeFileSha256Hex(partPath, &hashErr);
-    if (out.actual_sha256.empty() || out.actual_sha256 != aManifest.sha256)
+    };
+    if (cancelled()) return fail(Status::Cancelled);
+    transfer::Checkpoint file(partPath, aManifest.size, aManifest.sha256);
+    if (!file.open(false)) return fail(Status::Disk);
+    TransferStats stats;
+    const auto delta = VerifiedDelta(aManifest);
+    if (!delta.spans.empty() && file.count('0'))
     {
-        std::filesystem::remove(partPath, ec);
-        out.error_message = "安装包 SHA-256 安全校验未通过，已自动丢弃";
-        return out;
+        const auto base = FindBase(aCacheDir, delta, aCancelFlag);
+        if (!base.empty() && !file.seed(base, delta, cancelled))
+        {
+            if (cancelled()) return fail(Status::Cancelled);
+            if (!file.restart()) return fail(Status::Disk);
+        }
+    }
+    if (cancelled()) return fail(Status::Cancelled);
+    stats.reused = file.count('L');
+    stats.resumed = file.count('D');
+    stats.total = aManifest.size - stats.reused;
+    if (stats.reused) stats.kind = TransferKind::Delta;
+    else if (!aManifest.delta_map.empty()) stats.kind = TransferKind::FullFallback;
+    stats.start = Clock::now();
+
+    auto status = FetchRanges(aManifest, file, stats, aOnProgress, aCancelFlag);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        if (cancelled()) return fail(Status::Cancelled);
+        if (status == Status::NeedFull)
+        {
+            status = FetchFull(aManifest, file, stats, aOnProgress, aCancelFlag);
+            attempt = 1;
+        }
+        if (status != Status::Complete) return fail(status);
+        file.close();
+        if (cancelled()) return fail(Status::Cancelled);
+        if (file.count('0') == 0 && std::filesystem::file_size(partPath, ec) == aManifest.size)
+            out.actual_sha256 = ComputeFileSha256Hex(partPath);
+        if (out.actual_sha256 == aManifest.sha256) break;
+        file.discard();
+        if (attempt == 1)
+        {
+            out.error_message = "安装包完整性校验失败，已丢弃损坏的下载";
+            return out;
+        }
+        // A corrupt checkpoint, stale CDN range or invalid reuse map gets one
+        // clean attempt only. Never bypass publisher or manifest verification.
+        status = Status::NeedFull;
     }
 
+    if (cancelled()) return fail(Status::Cancelled);
     if (!verifyAuthenticodeIfRequired(partPath))
     {
-        std::filesystem::remove(partPath, ec);
+        file.discard();
         return out;
     }
-
-    std::filesystem::remove(finalPath, ec);
-    std::filesystem::rename(partPath, finalPath, ec);
-    if (ec)
+    if (cancelled()) return fail(Status::Cancelled);
+    if (!::MoveFileExW(partPath.c_str(), finalPath.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
         out.error_message = "保存已校验安装包失败";
         return out;
     }
-
-    for (const auto& entry : std::filesystem::directory_iterator(aCacheDir, ec))
+    std::filesystem::remove(file.index, ec);
+    // Keep the verified target as the next base. Never prune other in-flight
+    // downloads, their journals, or newer installers being staged separately.
+    constexpr std::wstring_view prefix = L"LixteenEDA-Setup-";
+    for (std::filesystem::directory_iterator it(aCacheDir, ec), end; !ec && it != end; it.increment(ec))
     {
-        std::error_code rmEc;
-        if (!entry.is_regular_file(rmEc))
+        const auto& candidate = it->path();
+        std::error_code err;
+        if (candidate == finalPath || candidate.extension() != L".exe" ||
+            !it->is_regular_file(err) || it->is_symlink(err)) continue;
+        const auto stem = candidate.stem().wstring();
+        if (!stem.starts_with(prefix)) continue;
+        auto version = WideToUtf8(stem.substr(prefix.size()));
+        int rev = 0;
+        const auto tag = version.rfind("-r");
+        if (tag != std::string::npos)
         {
-            continue;
+            if (!ParseNonNegIntStrict(version.substr(tag + 2), rev)) continue;
+            version.resize(tag);
         }
-        const std::filesystem::path ep    = entry.path();
-        const std::string           fname = WideToUtf8(ep.filename().wstring());
-        if (fname.rfind("LixteenEDA-Setup-", 0) == 0 && ep.filename() != finalPath.filename())
-        {
-            std::filesystem::remove(ep, rmEc);
-        }
+        if (version.find_first_not_of("0123456789.") == std::string::npos &&
+            IsRemoteUpdateNewer(version, rev, aManifest.version, aManifest.hotfix_rev, nullptr))
+            std::filesystem::remove(candidate, err);
     }
-
-    if (aOnProgress)
-    {
-        aOnProgress(DownloadProgress{aManifest.size, aManifest.size, 100, completedSpeedBps});
-    }
-    out.ok             = true;
+    stats.emit(aOnProgress, true);
+    out.ok = true;
     out.installer_path = finalPath;
     return out;
 }

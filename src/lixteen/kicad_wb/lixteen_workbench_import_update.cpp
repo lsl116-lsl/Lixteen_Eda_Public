@@ -1,3 +1,5 @@
+#include <lixteen/import/eprj3.h>
+#include <kiid.h>
 #include <lixteen/import/import_folder.h>
 #include "kicad_wb/lixteen_workbench_host_internal.h"
 #include "kicad_wb/lixteen_help_center_dialog.h"
@@ -1583,6 +1585,77 @@ ManagedImportResult LIXTEEN_WORKBENCH_HOST::ImportExternalDesignBatch(
         return res;
     }
 
+    // Keep the source path for provenance, digest checks and target naming.
+    // Only the paths handed to the two native readers refer to the scratch ZIP.
+    struct ProArchive
+    {
+        std::filesystem::path path;
+        ~ProArchive()
+        {
+            if (!path.empty())
+            {
+                std::error_code ignored;
+                std::filesystem::remove(path, ignored);
+                std::filesystem::remove(path.parent_path(), ignored);
+            }
+        }
+    } scratch;
+    const auto isFolderManifest = [](const std::filesystem::path& p) {
+        return PathToWx(p.extension()).CmpNoCase(wxS(".eprj3")) == 0;
+    };
+    const bool proSch = isFolderManifest(disc.schematic_entry);
+    const bool proPcb = isFolderManifest(disc.pcb_entry);
+    if (proSch || proPcb)
+    {
+        const auto& manifest = proSch ? disc.schematic_entry : disc.pcb_entry;
+        lixteen::import::ProFolderResult conversion;
+        std::error_code tempError;
+        const auto tempRoot = std::filesystem::temp_directory_path(tempError);
+        const auto tempDir = tempRoot / PathFromUtf8("ViaLeap-" + KIID().AsStdString());
+        if (proSch && proPcb && disc.schematic_entry != disc.pcb_entry)
+            conversion.error = "请分别导入不同的嘉立创工程";
+        else if (tempError || !std::filesystem::create_directory(tempDir, tempError))
+            conversion.error = "无法创建导入临时目录";
+        else
+        {
+            scratch.path = tempDir / manifest.filename();
+            scratch.path.replace_extension(".epro");
+            const auto label = wxString::FromUTF8("正在转换嘉立创专业版工程…");
+            APP_PROGRESS_DIALOG progress(title, label, 1, m_managerFrame, false,
+                                         wxPD_APP_MODAL | wxPD_AUTO_HIDE | wxPD_CAN_ABORT);
+            if (!RunImportPreparation(progress, 0, label, [&](std::stop_token stop) {
+                    conversion = lixteen::import::ConvertProFolder(manifest, scratch.path, proSch, proPcb, stop);
+                }))
+            {
+                appendImportNote(lixteen::workbench::DiagnosticSeverity::Info, "import_cancelled",
+                                 "已取消导入，未写入目标工程", "");
+                return res;
+            }
+        }
+        if (!conversion.error.empty())
+        {
+            appendImportNote(lixteen::workbench::DiagnosticSeverity::Error, "import_eprj3",
+                             "嘉立创专业版工程转换失败", conversion.error);
+            m_messagesBoard.ReplaceSource(lixteen::workbench::DiagnosticSource::Import, res.diagnostics);
+            AppendSystemConsoleMessage(lixteen::workbench::DiagnosticSeverity::Error, "import_eprj3",
+                                       "嘉立创工程转换失败", conversion.error);
+            ShowCheckInspectorPane(4);
+            RefreshDiagnosticViews();
+            res.source_files_untouched = (preSnap == snapshot());
+            return res;
+        }
+        for (const auto& warning : conversion.warnings)
+            appendImportNote(lixteen::workbench::DiagnosticSeverity::Warning,
+                             "import_eprj3_partial", "嘉立创工程部分对象需复核", warning);
+        if (proSch)
+        {
+            disc.schematic_entry = scratch.path;
+            disc.schematic_files = {scratch.path};
+        }
+        if (proPcb)
+            disc.pcb_entry = scratch.path;
+    }
+
     if (disc.primary_format == lixteen::import::DesignFormat::KiCad &&
         !aRequest.merge_into_active_project)
     {
@@ -2258,10 +2331,10 @@ void LIXTEEN_WORKBENCH_HOST::PromptSmartImportFile()
     }
 
     const wxString wildcard = wxString::FromUTF8(
-        "All Supported EDA Formats|*.PrjPcb;*.SchDoc;*.PcbDoc;*.IntLib;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.epro;*.eprj;*.epro2;*.zip;*.json;*.opj;*.dsn;*.olb;*.brd;*.mcm;*.sip;*.asc;*.pcb;*.txt;*.epf;*.sch;*.csa;*.cpa|"
+        "All Supported EDA Formats|*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc;*.IntLib;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json;*.opj;*.dsn;*.olb;*.brd;*.mcm;*.sip;*.asc;*.pcb;*.txt;*.epf;*.sch;*.csa;*.cpa|"
         "Cadence (OrCAD + Allegro) (*.opj;*.dsn;*.olb;*.brd;*.mcm;*.sip)|*.opj;*.dsn;*.olb;*.brd;*.mcm;*.sip|"
-        "Altium Designer (*.PrjPcb;*.SchDoc;*.PcbDoc;*.IntLib)|*.PrjPcb;*.SchDoc;*.PcbDoc;*.IntLib;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc|"
-        "嘉立创 EDA (*.epro;*.eprj;*.epro2;*.zip;*.json)|*.epro;*.eprj;*.epro2;*.zip;*.json|"
+        "Altium Designer (*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc;*.IntLib)|*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc;*.IntLib;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc|"
+        "嘉立创 EDA (*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json)|*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json|"
         "PADS / EAGLE / CADSTAR (*.asc;*.pcb;*.txt;*.epf;*.sch;*.brd;*.csa;*.cpa)|*.asc;*.pcb;*.txt;*.epf;*.sch;*.brd;*.csa;*.cpa|"
         "All files (*.*)|*.*");
 
@@ -2778,12 +2851,12 @@ void LIXTEEN_WORKBENCH_HOST::PromptCombinedImportDialog(const wxString& aPresetT
         const wxString wc = isCadence
                                 ? wxString::FromUTF8(
                                       "OrCAD Capture 原理图 / 工程 (*.dsn;*.opj)|*.dsn;*.opj|"
-                                      "全部原理图格式 (*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.zip;*.json)|"
-                                      "*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.zip;*.json|"
+                                      "全部原理图格式 (*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.prj;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json)|"
+                                      "*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.prj;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json|"
                                       "All files (*.*)|*.*")
                                 : wxString::FromUTF8(
-                                      "全部原理图格式 (*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.zip;*.json)|"
-                                      "*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.zip;*.json|"
+                                      "全部原理图格式 (*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.prj;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json)|"
+                                      "*.dsn;*.opj;*.SchDoc;*.PrjPcb;*.prj;*.asc;*.txt;*.epf;*.sch;*.csa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json|"
                                       "OrCAD Capture (*.dsn;*.opj)|*.dsn;*.opj|"
                                       "All files (*.*)|*.*");
         wxFileDialog fd(&dlg, wxString::FromUTF8("选择原理图源文件"), wxEmptyString, wxEmptyString,
@@ -2841,12 +2914,12 @@ void LIXTEEN_WORKBENCH_HOST::PromptCombinedImportDialog(const wxString& aPresetT
         const wxString wc = isCadence
                                 ? wxString::FromUTF8(
                                       "Cadence Allegro PCB (*.brd;*.mcm;*.sip)|*.brd;*.mcm;*.sip|"
-                                      "全部 PCB 格式 (*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.zip;*.json)|"
-                                      "*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.zip;*.json|"
+                                      "全部 PCB 格式 (*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json)|"
+                                      "*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json|"
                                       "All files (*.*)|*.*")
                                 : wxString::FromUTF8(
-                                      "全部 PCB 格式 (*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.zip;*.json)|"
-                                      "*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.zip;*.json|"
+                                      "全部 PCB 格式 (*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json)|"
+                                      "*.brd;*.mcm;*.sip;*.PcbDoc;*.cspcbdoc;*.cmpcbdoc;*.swpcbdoc;*.asc;*.pcb;*.cpa;*.epro;*.eprj;*.epro2;*.eprj3;*.zip;*.json|"
                                       "Cadence Allegro (*.brd;*.mcm;*.sip)|*.brd;*.mcm;*.sip|"
                                       "All files (*.*)|*.*");
         wxFileDialog fd(&dlg, wxString::FromUTF8("选择 PCB 源文件"), wxEmptyString, wxEmptyString,
@@ -2927,7 +3000,7 @@ void LIXTEEN_WORKBENCH_HOST::PromptCombinedImportDialog(const wxString& aPresetT
     {
         req.source_paths.push_back(finalSch);
     }
-    if (!finalPcb.empty())
+    if (!finalPcb.empty() && finalPcb != finalSch)
     {
         req.source_paths.push_back(finalPcb);
     }

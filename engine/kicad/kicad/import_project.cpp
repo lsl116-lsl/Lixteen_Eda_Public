@@ -194,7 +194,7 @@ void KICAD_MANAGER_FRAME::OnImportAltiumProjectFiles( wxCommandEvent& event )
     if( m_lixteenHost )
     {
         m_lixteenHost->PromptSmartImportFormat( wxString::FromUTF8(
-                "Altium Designer (*.PrjPcb;*.SchDoc;*.PcbDoc)|*.PrjPcb;*.SchDoc;*.PcbDoc|All files (*.*)|*.*" ) );
+                "Altium Designer (*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc)|*.PrjPcb;*.prj;*.SchDoc;*.PcbDoc|All files (*.*)|*.*" ) );
         return;
     }
 
@@ -253,7 +253,7 @@ void KICAD_MANAGER_FRAME::OnImportEasyEdaProFiles( wxCommandEvent& event )
     if( m_lixteenHost )
     {
         m_lixteenHost->PromptSmartImportFormat( wxString::FromUTF8(
-                "嘉立创 EDA 专业版 / EasyEDA Pro (*.epro;*.eprj;*.zip)|*.epro;*.eprj;*.zip|All files (*.*)|*.*" ) );
+                "嘉立创 EDA 专业版 / EasyEDA Pro (*.epro;*.eprj;*.epro2;*.eprj3;*.zip)|*.epro;*.eprj;*.epro2;*.eprj3;*.zip|All files (*.*)|*.*" ) );
         return;
     }
 

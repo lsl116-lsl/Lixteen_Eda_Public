@@ -1,3 +1,4 @@
+#include "lixteen/import/eprj3.h"
 #include <lixteen/import/import_folder.h>
 #include "lixteen/import/import_orchestrator.h"
 #include "lixteen/util/fs.h"
@@ -1095,11 +1096,11 @@ bool ShouldSkipDirectoryName(std::string_view lower_name)
 
 bool IsCandidateEdaFileExtension(std::string_view ext_lower) noexcept
 {
-    static constexpr std::array<std::string_view, 43> kExts = {
-        ".prjpcb", ".schdoc", ".pcbdoc", ".schlib", ".pcblib", ".intlib",
+    static constexpr std::array<std::string_view, 45> kExts = {
+        ".prjpcb", ".prj", ".schdoc", ".pcbdoc", ".schlib", ".pcblib", ".intlib",
         ".cschdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc",
         ".opj", ".dsn", ".olb", ".brd", ".mcm", ".sip", ".alg", ".dra", ".pad", ".psm",
-        ".epro", ".eprj", ".epro2", ".elibz", ".esch", ".epcb", ".esym", ".efp", ".efoo",
+        ".epro", ".eprj", ".epro2", ".eprj3", ".elibz", ".esch", ".epcb", ".esym", ".efp", ".efoo",
         ".zip", ".json",
         ".asc", ".txt", ".sch", ".pcb", ".epf", ".lbr",
         ".csa", ".cpa",
@@ -1935,19 +1936,10 @@ bool TryResolveCrossDirManifestDoc(
         }
     }
 
-    // 2. Native wide/ANSI path check for legacy non-UTF-8 strings
-    {
-        const std::filesystem::path cand_native(rel);
-        const std::filesystem::path native_direct =
-            cand_native.is_relative() ? (base_dir / cand_native).lexically_normal()
-                                      : cand_native.lexically_normal();
-        if (acceptExistingFile(native_direct))
-        {
-            return true;
-        }
-    }
-
-    // 3. Multi-segment path suffix and filename match across scoped project tree (relocated project)
+    // ReadTextFileUtf8 already decoded BOM/legacy ANSI. A second native
+    // conversion here can throw on a missing non-ASCII library and discard
+    // every document after it, including a perfectly valid PCB.
+    // 2. Try path suffixes for a relocated project.
     const std::vector<std::string> raw_segs = SplitLowerNormalizedSegments(rel);
     std::vector<std::string> tail_segs;
     for (const auto& s : raw_segs)
@@ -2498,6 +2490,14 @@ FormatDetectionResult DetectFormatFromBuffer(
     const std::string_view text_head(
         text_scan.data(), std::min<std::size_t>(text_scan.size(), 4096));
     const std::string text_lower = ToLowerAscii(text_scan);
+
+    if (ext_lower == ".eprj3" && text_head.starts_with("{") &&
+        text_lower.find("\"format\"") != std::string::npos &&
+        text_lower.find("\"folder\"") != std::string::npos &&
+        text_lower.find("\"profile\"") != std::string::npos)
+    {
+        return {DesignFormat::EasyEdaPro, true, "EasyEDA Pro folder project", ArtifactRole::ProjectBundle};
+    }
 
     // 4. Reject Specctra DSN before any .dsn fallback
     if (text_head.starts_with("(pcb ") || text_head.starts_with("(PCB ") ||
@@ -3286,7 +3286,7 @@ DiscoveredImportProject DiscoverImportSource(const std::filesystem::path& source
                 for (const auto& cand_path : scoped_candidates)
                 {
                     const std::string cext = ExtensionLower(PathToUtf8(cand_path));
-                    if ((det.format == DesignFormat::Altium && cext == ".prjpcb") ||
+                    if ((det.format == DesignFormat::Altium && (cext == ".prjpcb" || cext == ".prj")) ||
                         ((det.format == DesignFormat::OrCadSchematic ||
                           det.format == DesignFormat::CadenceAllegro) && cext == ".opj") ||
                         (det.format == DesignFormat::EagleXml && cext == ".epf"))
@@ -3664,6 +3664,18 @@ DiscoveredImportProject DiscoverImportSource(const std::filesystem::path& source
         {
             result.root_source = vf.path;
             bool has_sheet = false, has_pcb = false, has_lib = false;
+            if (vf_ext == ".eprj3")
+            {
+                result.project_manifest_file = vf.path;
+                const auto folder = InspectProFolder(vf.path);
+                if (!folder.error.empty())
+                    result.warnings.push_back("嘉立创工程目录无效 " + folder.error);
+                if (folder.schematic)
+                    pushUniqueSch(vf.path);
+                if (folder.pcb)
+                    result.pcb_entry = vf.path;
+                continue;
+            }
             InspectEasyEdaProZipCapabilities(vf.path, has_sheet, has_pcb, has_lib);
             if (has_sheet || !has_pcb)
             {
@@ -4301,6 +4313,34 @@ std::vector<CompanionCandidate> FindCompanionCandidates(
         anchor_dir = anchor_path.parent_path();
     }
 
+    // Use the same resolved manifest as the actual import. Nearby projects
+    // can have a closer stem or newer timestamps than the declared board.
+    if (anchor_det.magic_confirmed && anchor_det.role == ArtifactRole::ProjectBundle &&
+        (anchor_det.format == DesignFormat::Altium || anchor_det.format == DesignFormat::EasyEdaPro))
+    {
+        const auto bundle = DiscoverImportSource(anchor_path);
+        auto add = [&](const std::filesystem::path& path)
+        {
+            if (path.empty())
+                return;
+            CompanionCandidate c;
+            c.path = path;
+            c.role = desired_role;
+            c.format = anchor_det.format;
+            c.same_stem = SameStemAsciiInsensitive(path, anchor_path);
+            c.is_backup_or_autosave = IsBackupOrAutosaveFilename(path);
+            c.mtime_order = FileMtimeOrder(path);
+            out.push_back(std::move(c));
+        };
+        if (desired_role == ArtifactRole::Pcb)
+            add(bundle.pcb_entry);
+        else if (desired_role == ArtifactRole::Schematic)
+            for (const auto& sheet : bundle.schematic_files)
+                add(sheet);
+        if (desired_role == ArtifactRole::Pcb || desired_role == ArtifactRole::Schematic)
+            return out;
+    }
+
     const std::vector<std::filesystem::path> scoped = CollectScopedCompanionFiles(
         anchor_dir,
         anchor_det.magic_confirmed ? anchor_det.format : DesignFormat::Unknown,
@@ -4347,7 +4387,7 @@ std::vector<CompanionCandidate> FindCompanionCandidates(
     for (const auto& sp : scoped)
     {
         const std::string ext = ExtensionLower(PathToUtf8(sp));
-        if (ext == ".prjpcb" || ext == ".opj" || ext == ".epf")
+        if (ext == ".prjpcb" || ext == ".prj" || ext == ".opj" || ext == ".epf")
         {
             const auto mdet = DetectFormatFromFile(sp);
             if (mdet.magic_confirmed && mdet.role == ArtifactRole::ProjectBundle &&
